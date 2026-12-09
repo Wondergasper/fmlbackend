@@ -1,5 +1,5 @@
 """
-celery_app.py — Celery Application Configuration for Farm-Connect
+celery_app.py — Celery Application Configuration for Farmers Market
 """
 
 import os
@@ -48,7 +48,7 @@ REDIS_URL = settings.redis_url
 BROKER_URL = settings.celery_broker_url
 
 celery_app = Celery(
-    "farmconnect_tasks",
+    "farmers_market_tasks",
     broker=BROKER_URL,
     backend=settings.celery_result_backend,
     include=["services.email"]

@@ -1,5 +1,5 @@
 """
-services/email.py — Farm-Connect Email Notification Service
+services/email.py — Farmers Market Email Notification Service
 
 Sends transactional emails via Resend.ai (primary) with SendGrid and SMTP fallbacks.
 Ordinary notifications log delivery failures. OTP emails raise on failure so
@@ -7,9 +7,9 @@ requests can report errors and queued tasks can retry.
 
 Environment variables required (.env):
   RESEND_API_KEY         — Resend.ai API key
-  FROM_EMAIL             — Sender address, e.g. noreply@farmconnect.ng
-  FROM_NAME              — Sender display name, e.g. Farm-Connect
-  FRONTEND_URL           — Base URL for CTA buttons, e.g. https://farmconnect.ng
+  FROM_EMAIL             — Sender address, e.g. noreply@farmersmarketltd.com
+  FROM_NAME              — Sender display name, e.g. Farmers Market
+  FRONTEND_URL           — Base URL for CTA buttons, e.g. https://farmersmarketltd.com
   SENDGRID_API_KEY       — SendGrid API key (optional fallback)
 
 Optional SMTP fallback (used when SENDGRID_API_KEY is not set):
@@ -37,6 +37,7 @@ from email.mime.text import MIMEText
 from typing import Optional
 from celery_app import celery_app
 from config import settings
+from services.frontend import verification_url
 
 # Populate os.environ from .env so the os.getenv(...) calls below pick up our
 # config. pydantic-settings loads .env into the `settings` object but does NOT
@@ -54,9 +55,9 @@ logger = logging.getLogger(__name__)
 RESEND_API_KEY  = settings.resend_api_key
 RESEND_API_URL  = "https://api.resend.com/emails"
 SENDGRID_API_KEY = settings.sendgrid_api_key
-FROM_EMAIL       = os.getenv("FROM_EMAIL", "noreply@farmconnect.ng")
-FROM_NAME        = os.getenv("FROM_NAME", "Farm-Connect")
-FRONTEND_URL     = os.getenv("FRONTEND_URL", "http://localhost:5173")
+FROM_EMAIL       = os.getenv("FROM_EMAIL", "noreply@farmersmarketltd.com")
+FROM_NAME        = os.getenv("FROM_NAME", "Farmers Market")
+FRONTEND_URL     = settings.frontend_url.rstrip("/")
 
 SMTP_HOST = settings.smtp_host
 SMTP_PORT = settings.smtp_port
@@ -79,7 +80,7 @@ COLOR_WHITE     = "#FFFFFF"
 # ---------------------------------------------------------------------------
 
 def _base_html(title: str, body: str) -> str:
-    """Wraps body HTML in a responsive email frame with Farm-Connect branding."""
+    """Wraps body HTML in a responsive email frame with Farmers Market branding."""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -100,7 +101,7 @@ def _base_html(title: str, body: str) -> str:
             <td style="background-color:{COLOR_DARK};padding:28px 32px;text-align:center;">
               <span style="font-size:28px;">🌾</span>
               <h1 style="margin:8px 0 0;color:{COLOR_WHITE};font-size:22px;
-                         font-weight:800;letter-spacing:-0.5px;">Farm-Connect</h1>
+                         font-weight:800;letter-spacing:-0.5px;">Farmers Market</h1>
               <p style="margin:4px 0 0;color:rgba(255,255,255,0.6);font-size:12px;">
                 Nigeria's Freshest Farmers Market
               </p>
@@ -118,15 +119,15 @@ def _base_html(title: str, body: str) -> str:
           <tr>
             <td style="background-color:{COLOR_ACCENT};padding:20px 32px;text-align:center;">
               <p style="margin:0;font-size:12px;color:{COLOR_MUTED};">
-                © {datetime.now().year} Farm-Connect Nigeria · 
+                © {datetime.now().year} Farmers Market Nigeria ·
                 <a href="{FRONTEND_URL}" style="color:{COLOR_PRIMARY};text-decoration:none;">
                   Visit our market
                 </a>
               </p>
               <p style="margin:6px 0 0;font-size:11px;color:{COLOR_MUTED};">
-                You received this email because you have an account on Farm-Connect.<br/>
+                You received this email because you have an account on Farmers Market.<br/>
                 If you did not take this action, please 
-                <a href="mailto:support@farmconnect.ng" style="color:{COLOR_PRIMARY};">
+                <a href="mailto:support@farmersmarketltd.com" style="color:{COLOR_PRIMARY};">
                   contact support
                 </a>.
               </p>
@@ -218,7 +219,7 @@ def _send_via_resend(to: str, subject: str, html: str) -> None:
         headers={
             "Authorization": f"Bearer {RESEND_API_KEY}",
             "Content-Type": "application/json",
-            "User-Agent": "Farm-Connect/1.0",
+            "User-Agent": "Farmers Market/1.0",
         },
         method="POST",
     )
@@ -323,7 +324,7 @@ def send_email(to: str, subject: str, html: str, *, raise_on_failure: bool = Fal
 # ===========================================================================
 
 @celery_app.task(autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
-def send_otp_email(email: str, name: str, otp_code: str) -> None:
+def send_otp_email(email: str, name: str, otp_code: str, role: str | None = None) -> None:
     """#0 — Send email OTP verification code."""
     first = name.split()[0] if name else "there"
     body = f"""
@@ -331,7 +332,7 @@ def send_otp_email(email: str, name: str, otp_code: str) -> None:
       Your verification code 🔐
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;line-height:1.6;">
-      Hi {first}, use the code below to verify your Farm-Connect account.
+      Hi {first}, use the code below to verify your Farmers Market account.
       This code expires in <strong>10 minutes</strong>.
     </p>
     <div style="text-align:center;margin:32px 0;">
@@ -344,9 +345,9 @@ def send_otp_email(email: str, name: str, otp_code: str) -> None:
     <p style="margin:0;font-size:13px;color:{COLOR_MUTED};text-align:center;">
       If you did not request this code, please ignore this email.
     </p>
-    {_btn("Go to Farm-Connect →", FRONTEND_URL)}
+    {_btn("Verify your email →", verification_url(email, role))}
     """
-    send_email(email, f"Your Farm-Connect verification code: {otp_code}", _base_html("OTP Verification", body), raise_on_failure=True)
+    send_email(email, f"Your Farmers Market verification code: {otp_code}", _base_html("OTP Verification", body), raise_on_failure=True)
 
 
 # ===========================================================================
@@ -359,7 +360,7 @@ def send_welcome_customer(email: str, name: str) -> None:
     first = name.split()[0] if name else "there"
     body = f"""
     <h2 style="margin:0 0 8px;color:{COLOR_DARK};font-size:24px;font-weight:800;">
-      Welcome to Farm-Connect, {first}! 🌾
+      Welcome to Farmers Market, {first}! 🌾
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;line-height:1.6;">
       Your account is ready. You can now browse fresh produce sourced directly
@@ -373,9 +374,9 @@ def send_welcome_customer(email: str, name: str) -> None:
       <li>💰 Fund your wallet to place orders instantly</li>
       <li>📦 Track deliveries in real-time</li>
     </ul>
-    {_btn("Browse the Market →", FRONTEND_URL + "/marketplace")}
+    {_btn("Browse the Market →", FRONTEND_URL + "/dashboard/customer/browse")}
     """
-    send_email(email, f"Welcome to Farm-Connect, {first}! 🌾", _base_html("Welcome", body))
+    send_email(email, f"Welcome to Farmers Market, {first}! 🌾", _base_html("Welcome", body))
 
 
 @celery_app.task(autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
@@ -386,7 +387,7 @@ def send_welcome_vendor(email: str, name: str) -> None:
       Welcome, {name}! Your vendor application is under review 🌱
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;line-height:1.6;">
-      Thank you for registering as a vendor on Farm-Connect. Our team will review
+      Thank you for registering as a vendor on Farmers Market. Our team will review
       your application and respond within <strong>24 hours</strong>.
     </p>
     {_divider()}
@@ -399,9 +400,9 @@ def send_welcome_vendor(email: str, name: str) -> None:
     <p style="margin:0;font-size:13px;color:{COLOR_MUTED};">
       You'll receive another email as soon as your account is approved.
     </p>
-    {_btn("Go to your dashboard →", FRONTEND_URL + "/vendor")}
+    {_btn("Go to your dashboard →", FRONTEND_URL + "/farmer/dashboard")}
     """
-    send_email(email, "Farm-Connect — Your vendor application is under review", _base_html("Vendor Application", body))
+    send_email(email, "Farmers Market — Your vendor application is under review", _base_html("Vendor Application", body))
 
 
 @celery_app.task(autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
@@ -420,7 +421,7 @@ def send_admin_new_vendor(admin_email: str, vendor_name: str, vendor_email: str,
         _info_row("Vendor ID:", f"<code>{vendor_id}</code>"),
         _info_row("Status:", _badge("Pending Approval", "#D97706")),
     )}
-    {_btn("Review in Admin Dashboard →", FRONTEND_URL + "/admin/vendors")}
+    {_btn("Review in Admin Dashboard →", FRONTEND_URL + "/dashboard/admin/vendors")}
     """
     send_email(admin_email, f"New vendor application — {vendor_name}", _base_html("New Vendor", body))
 
@@ -433,7 +434,7 @@ def send_vendor_approved(email: str, name: str) -> None:
       Congratulations, {name}! Your vendor account is approved ✅
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;line-height:1.6;">
-      Your Farm-Connect vendor account has been reviewed and approved. You can
+      Your Farmers Market vendor account has been reviewed and approved. You can
       now list products and start receiving orders from customers across Nigeria.
     </p>
     {_divider()}
@@ -443,9 +444,9 @@ def send_vendor_approved(email: str, name: str) -> None:
       <li>Add your first <strong>product listing</strong></li>
       <li>Start fulfilling <strong>orders</strong>!</li>
     </ol>
-    {_btn("Go to your dashboard →", FRONTEND_URL + "/vendor")}
+    {_btn("Go to your dashboard →", FRONTEND_URL + "/farmer/dashboard")}
     """
-    send_email(email, "Your Farm-Connect vendor account is approved! ✅", _base_html("Account Approved", body))
+    send_email(email, "Your Farmers Market vendor account is approved! ✅", _base_html("Account Approved", body))
 
 
 @celery_app.task(autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
@@ -462,7 +463,7 @@ def send_vendor_suspended(email: str, name: str, reason: Optional[str] = None) -
       Your vendor account has been suspended ⚠️
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;line-height:1.6;">
-      Hi {name}, your Farm-Connect vendor account has been temporarily suspended.
+      Hi {name}, your Farmers Market vendor account has been temporarily suspended.
       Your active listings have been hidden from the marketplace.
     </p>
     {reason_block}
@@ -470,12 +471,12 @@ def send_vendor_suspended(email: str, name: str, reason: Optional[str] = None) -
     <p style="margin:0;font-size:14px;color:{COLOR_MUTED};">
       If you believe this is a mistake or would like to appeal, please reply to
       this email or contact 
-      <a href="mailto:support@farmconnect.ng" style="color:{COLOR_PRIMARY};">
-        support@farmconnect.ng
+      <a href="mailto:support@farmersmarketltd.com" style="color:{COLOR_PRIMARY};">
+        support@farmersmarketltd.com
       </a>.
     </p>
     """
-    send_email(email, "Important: Your Farm-Connect account has been suspended", _base_html("Account Suspended", body))
+    send_email(email, "Important: Your Farmers Market account has been suspended", _base_html("Account Suspended", body))
 
 
 # ===========================================================================
@@ -555,7 +556,7 @@ def send_order_confirmation(
         _info_row("Order total:", _naira(total_kobo)),
         _info_row("Wallet balance:", _naira(new_balance_kobo) + " remaining"),
     )}
-    {_btn("Track your order →", FRONTEND_URL + "/customer/orders/" + order_id)}
+    {_btn("Track your order →", FRONTEND_URL + "/dashboard/customer/orders")}
     """
     send_email(
         email,
@@ -591,7 +592,7 @@ def send_new_sale_alert(
     <p style="margin:16px 0 0;font-size:13px;color:{COLOR_MUTED};">
       Once dispatched, mark the order as <strong>"In Transit"</strong> from your dashboard.
     </p>
-    {_btn("View order →", FRONTEND_URL + "/vendor/orders")}
+    {_btn("View order →", FRONTEND_URL + "/farmer/dashboard/ops")}
     """
     send_email(
         vendor_email,
@@ -614,7 +615,7 @@ def send_order_in_transit(
       Your order is on the way! 🚚
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;">
-      Hi {first}, great news — your Farm-Connect order has been dispatched and
+      Hi {first}, great news — your Farmers Market order has been dispatched and
       is heading to you now.
     </p>
     {_info_table(
@@ -625,7 +626,7 @@ def send_order_in_transit(
     <p style="margin:16px 0 0;font-size:13px;color:{COLOR_MUTED};">
       Please ensure someone is available at the delivery address to receive your order.
     </p>
-    {_btn("Track your order →", FRONTEND_URL + "/customer/orders/" + order_id)}
+    {_btn("Track your order →", FRONTEND_URL + "/dashboard/customer/orders")}
     """
     send_email(
         email,
@@ -647,7 +648,7 @@ def send_order_delivered(
       Order delivered! ✅
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;">
-      Hi {first}, your Farm-Connect order has been marked as delivered.
+      Hi {first}, your Farmers Market order has been marked as delivered.
       We hope you enjoy your fresh produce!
     </p>
     {_info_table(
@@ -658,11 +659,11 @@ def send_order_delivered(
       If you have any issues with your delivery — wrong items, damaged goods,
       or missing products — please contact us within <strong>24 hours</strong>.
     </p>
-    {_btn("View order & rate →", FRONTEND_URL + "/customer/orders/" + order_id)}
+    {_btn("View order & rate →", FRONTEND_URL + "/dashboard/customer/orders")}
     """
     send_email(
         email,
-        f"Your Farm-Connect order has been delivered ✅",
+        f"Your Farmers Market order has been delivered ✅",
         _base_html("Order Delivered", body),
     )
 
@@ -697,9 +698,9 @@ def send_order_cancelled(
     )}
     {note_block}
     <p style="margin:16px 0 0;font-size:13px;color:{COLOR_MUTED};">
-      The full amount of {_naira(total_kobo)} has been returned to your Farm-Connect wallet.
+      The full amount of {_naira(total_kobo)} has been returned to your Farmers Market wallet.
     </p>
-    {_btn("Browse the market →", FRONTEND_URL + "/marketplace")}
+    {_btn("Browse the market →", FRONTEND_URL + "/dashboard/customer/browse")}
     """
     send_email(
         email,
@@ -729,7 +730,7 @@ def send_wallet_topup_receipt(
       Wallet funded successfully 💰
     </h2>
     <p style="margin:0 0 16px;color:{COLOR_MUTED};font-size:14px;">
-      Hi {first}, your Farm-Connect wallet has been topped up.
+      Hi {first}, your Farmers Market wallet has been topped up.
     </p>
     {_info_table(
         _info_row("Amount added:", _naira(amount_kobo)),
@@ -739,15 +740,15 @@ def send_wallet_topup_receipt(
     )}
     <p style="margin:16px 0 0;font-size:13px;color:{COLOR_ERROR};">
       ⚠️ If you did not initiate this transaction, please contact 
-      <a href="mailto:support@farmconnect.ng" style="color:{COLOR_PRIMARY};">
-        support@farmconnect.ng
+      <a href="mailto:support@farmersmarketltd.com" style="color:{COLOR_PRIMARY};">
+        support@farmersmarketltd.com
       </a> immediately.
     </p>
-    {_btn("Shop now →", FRONTEND_URL + "/marketplace")}
+    {_btn("Shop now →", FRONTEND_URL + "/dashboard/customer/browse")}
     """
     send_email(
         email,
-        f"Wallet funded — {_naira(amount_kobo)} added to your Farm-Connect wallet",
+        f"Wallet funded — {_naira(amount_kobo)} added to your Farmers Market wallet",
         _base_html("Wallet Top-Up", body),
     )
 
@@ -780,7 +781,7 @@ def send_product_submitted(
     <p style="margin:16px 0 0;font-size:13px;color:{COLOR_MUTED};">
       You'll receive an email as soon as the review is complete.
     </p>
-    {_btn("View your listings →", FRONTEND_URL + "/vendor/products")}
+    {_btn("View your listings →", FRONTEND_URL + "/farmer/dashboard/catalog")}
     """
     send_email(
         vendor_email,
@@ -813,11 +814,11 @@ def send_product_approved(
         _info_row("Stock:", f"{stock} kg"),
         _info_row("Status:", _badge("Live ✅", "#276749")),
     )}
-    {_btn("View your listing →", FRONTEND_URL + "/marketplace")}
+    {_btn("View your listing →", FRONTEND_URL + "/dashboard/customer/browse")}
     """
     send_email(
         vendor_email,
-        f"✅ \"{product_name}\" is now live on Farm-Connect",
+        f"✅ \"{product_name}\" is now live on Farmers Market",
         _base_html("Product Approved", body),
     )
 
@@ -857,7 +858,7 @@ def send_product_rejected(
     <p style="margin:20px 0 0;font-size:14px;color:{COLOR_TEXT};">
       You can edit and resubmit your listing from your vendor dashboard.
     </p>
-    {_btn("Edit listing →", FRONTEND_URL + "/vendor/products")}
+    {_btn("Edit listing →", FRONTEND_URL + "/farmer/dashboard/catalog")}
     """
     send_email(
         vendor_email,
@@ -910,7 +911,7 @@ def send_weekly_vendor_digest(
           ⚠️ {low_n} product(s) running low on stock:
         </p>
         <p style="margin:0;font-size:13px;color:{COLOR_MUTED};">{names_str}</p>
-        {_btn("Update stock →", FRONTEND_URL + "/vendor/products", COLOR_ERROR)}
+        {_btn("Update stock →", FRONTEND_URL + "/farmer/dashboard/catalog", COLOR_ERROR)}
         """
 
     body = f"""
@@ -918,7 +919,7 @@ def send_weekly_vendor_digest(
       📊 Your weekly summary — {week}
     </h2>
     <p style="margin:0 0 20px;color:{COLOR_MUTED};font-size:14px;">
-      Hi {vendor_name}, here's how you did this week on Farm-Connect.
+      Hi {vendor_name}, here's how you did this week on Farmers Market.
     </p>
     {_info_table(
         _info_row("💰 Revenue:", _naira(rev)),
@@ -928,11 +929,11 @@ def send_weekly_vendor_digest(
         _info_row("🏆 Top product:", f"{top_p} ({top_u} kg)"),
     )}
     {low_stock_block}
-    {_btn("View full analytics →", FRONTEND_URL + "/vendor/analytics")}
+    {_btn("View full analytics →", FRONTEND_URL + "/farmer/dashboard")}
     """
     send_email(
         vendor_email,
-        f"📊 Your Farm-Connect summary — {week}",
+        f"📊 Your Farmers Market summary — {week}",
         _base_html("Weekly Digest", body),
     )
 
@@ -956,7 +957,7 @@ def send_password_reset_email(to_email: str, full_name: str, otp_code: str) -> N
       🔐 Reset Your Password
     </h2>
     <p style="margin:0 0 20px;color:{COLOR_MUTED};font-size:14px;">
-      Hi {full_name}, we received a request to reset your Farm-Connect password.
+      Hi {full_name}, we received a request to reset your Farmers Market password.
       Use the code below — it expires in <strong>15 minutes</strong>.
     </p>
 
@@ -995,7 +996,7 @@ def send_password_reset_email(to_email: str, full_name: str, otp_code: str) -> N
     """
     send_email(
         to_email,
-        "🔐 Your Farm-Connect Password Reset Code",
+        "🔐 Your Farmers Market Password Reset Code",
         _base_html("Password Reset", body),
         raise_on_failure=True,
     )

@@ -19,7 +19,7 @@ from services.google_maps import get_distance_and_eta as google_distance_and_eta
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 5.0
-_USER_AGENT = "FarmConnectLogistics/2.1 (contact@farmconnect.ng)"
+_USER_AGENT = "FarmersMarketLogistics/2.1 (contact@farmersmarketltd.com)"
 
 
 # ---------------------------------------------------------------------------

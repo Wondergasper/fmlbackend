@@ -191,7 +191,7 @@ def test_require_any_role_variadic():
 
 def test_register_request_validation():
     req = RegisterRequest(
-        email="rider@farmconnect.ng",
+        email="rider@farmersmarketltd.com",
         password="securepassword123",
         full_name="Swift Rider",
         role="rider",
@@ -199,7 +199,7 @@ def test_register_request_validation():
     assert req.role == "rider"
 
     req_alias = RegisterRequest(
-        email="driver@farmconnect.ng",
+        email="driver@farmersmarketltd.com",
         password="securepassword123",
         full_name="Van Driver",
         role="driver",
@@ -207,7 +207,7 @@ def test_register_request_validation():
     assert req_alias.role == "driver"
 
     req_logist = RegisterRequest(
-        email="dispatch@farmconnect.ng",
+        email="dispatch@farmersmarketltd.com",
         password="securepassword123",
         full_name="Dispatcher",
         role="logist",
@@ -216,7 +216,7 @@ def test_register_request_validation():
 
     with pytest.raises(ValueError):
         RegisterRequest(
-            email="bad@farmconnect.ng",
+            email="bad@farmersmarketltd.com",
             password="securepassword123",
             full_name="Hacker",
             role="superhacker",

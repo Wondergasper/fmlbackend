@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Farmers Market API",
-    "description": "Backend API for the Farm-Connect Farmers Market platform (Nigeria)",
+    "description": "Backend API for the Farmers Market Farmers Market platform (Nigeria)",
     "version": "2.1.0"
   },
   "paths": {

@@ -24,8 +24,8 @@ class MockUser:
         self.email = email
 
 CUSTOMER = MockUser("cust-001", "gasperwonder@gmail.com")
-VENDOR   = MockUser("vend-001", "wonderfarms@farmconnect.ng")
-ADMIN    = MockUser("admin-001", "admin@farmconnect.ng")
+VENDOR   = MockUser("vend-001", "wonderfarms@farmersmarketltd.com")
+ADMIN    = MockUser("admin-001", "admin@farmersmarketltd.com")
 
 
 # ---------------------------------------------------------------------------
@@ -122,11 +122,11 @@ def test_03_approve_vendor_triggers_approved_email(mock_dep_sp, mock_delay, mock
     app.dependency_overrides[get_current_user] = lambda: ADMIN
 
     mock_dep_sp.table.return_value = mock_db({"role": "admin"})
-    mock_admin.table.return_value = mock_db([{"id": "vend-001", "email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"}])
+    mock_admin.table.return_value = mock_db([{"id": "vend-001", "email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"}])
 
     resp = client.patch("/vendors/vend-001/status", json={"status": "Active"})
     assert resp.status_code == 200, resp.text
-    mock_delay.assert_called_once_with("wonderfarms@farmconnect.ng", "Wonder Farms")
+    mock_delay.assert_called_once_with("wonderfarms@farmersmarketltd.com", "Wonder Farms")
     print("  ✅ send_vendor_approved.delay called with correct args")
     app.dependency_overrides.clear()
 
@@ -143,11 +143,11 @@ def test_04_suspend_vendor_triggers_suspended_email(mock_dep_sp, mock_delay, moc
     app.dependency_overrides[get_current_user] = lambda: ADMIN
 
     mock_dep_sp.table.return_value = mock_db({"role": "admin"})
-    mock_admin.table.return_value = mock_db([{"id": "vend-001", "email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"}])
+    mock_admin.table.return_value = mock_db([{"id": "vend-001", "email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"}])
 
     resp = client.patch("/vendors/vend-001/status", json={"status": "Suspended", "reason": "Violating terms"})
     assert resp.status_code == 200, resp.text
-    mock_delay.assert_called_once_with("wonderfarms@farmconnect.ng", "Wonder Farms", "Violating terms")
+    mock_delay.assert_called_once_with("wonderfarms@farmersmarketltd.com", "Wonder Farms", "Violating terms")
     print("  ✅ send_vendor_suspended.delay called with correct args")
     app.dependency_overrides.clear()
 
@@ -163,8 +163,8 @@ def test_05_submit_product_triggers_submitted_email(mock_dep_sp, mock_delay, moc
     """POST /products → send_product_submitted.delay"""
     app.dependency_overrides[get_current_user] = lambda: VENDOR
 
-    mock_dep_sp.table.return_value = mock_db({"role": "vendor", "email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"})
-    mock_sp.table.return_value = mock_db({"role": "vendor", "email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"})
+    mock_dep_sp.table.return_value = mock_db({"role": "vendor", "email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"})
+    mock_sp.table.return_value = mock_db({"role": "vendor", "email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"})
     mock_admin.table.return_value = mock_db([{"id": "prod-001", "name": "Test Product"}])
 
     payload = {
@@ -179,7 +179,7 @@ def test_05_submit_product_triggers_submitted_email(mock_dep_sp, mock_delay, moc
     assert resp.status_code == 201, resp.text
     mock_delay.assert_called_once()
     args = mock_delay.call_args[0]
-    assert args[0] == "wonderfarms@farmconnect.ng"
+    assert args[0] == "wonderfarms@farmersmarketltd.com"
     assert args[1] == "Wonder Farms"
     assert args[2] == "Test Product"
     print("  ✅ send_product_submitted.delay called with correct args")
@@ -202,7 +202,7 @@ def test_06_approve_product_triggers_approved_email(mock_dep_sp, mock_delay, moc
     def sp_side_effect(table):
         if table == "profiles":
             # Vendor profile lookup for email
-            return mock_db({"email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"})
+            return mock_db({"email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"})
         return mock_db([])
     mock_sp.table.side_effect = sp_side_effect
 
@@ -213,7 +213,7 @@ def test_06_approve_product_triggers_approved_email(mock_dep_sp, mock_delay, moc
     assert resp.status_code == 200, resp.text
     mock_delay.assert_called_once()
     args = mock_delay.call_args[0]
-    assert args[0] == "wonderfarms@farmconnect.ng"
+    assert args[0] == "wonderfarms@farmersmarketltd.com"
     assert args[2] == "Test Product"
     print("  ✅ send_product_approved.delay called with correct args")
     app.dependency_overrides.clear()
@@ -234,7 +234,7 @@ def test_07_reject_product_triggers_rejected_email(mock_dep_sp, mock_delay, mock
 
     def sp_side_effect(table):
         if table == "profiles":
-            return mock_db({"email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"})
+            return mock_db({"email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"})
         return mock_db([])
     mock_sp.table.side_effect = sp_side_effect
 
@@ -244,7 +244,7 @@ def test_07_reject_product_triggers_rejected_email(mock_dep_sp, mock_delay, mock
     assert resp.status_code == 200, resp.text
     mock_delay.assert_called_once()
     args = mock_delay.call_args[0]
-    assert args[0] == "wonderfarms@farmconnect.ng"
+    assert args[0] == "wonderfarms@farmersmarketltd.com"
     assert args[2] == "Test Product"
     assert args[4] == "Poor quality"
     print("  ✅ send_product_rejected.delay called with correct args")
@@ -277,7 +277,7 @@ def test_08_place_order_triggers_all_notifications(mock_dep_sp, mock_sale_alert,
             if profile_calls <= 2:
                 return mock_db({"wallet_balance": 500000, "email": "gasperwonder@gmail.com", "full_name": "Gasper Wonder"})
             else:
-                return mock_db([{"id": VENDOR.id, "email": "wonderfarms@farmconnect.ng", "full_name": "Wonder Farms"}])
+                return mock_db([{"id": VENDOR.id, "email": "wonderfarms@farmersmarketltd.com", "full_name": "Wonder Farms"}])
         if table == "products":
             return mock_db([{"id": "prod-001", "price": 10000, "stock": 50, "status": "Approved", "vendor_id": VENDOR.id, "name": "Test Product"}])
         if table == "platform_config":
@@ -324,7 +324,7 @@ def test_08_place_order_triggers_all_notifications(mock_dep_sp, mock_sale_alert,
     # send_new_sale_alert
     if mock_sale_alert.called:
         s_args = mock_sale_alert.call_args[0]
-        assert s_args[0] == "wonderfarms@farmconnect.ng"
+        assert s_args[0] == "wonderfarms@farmersmarketltd.com"
         print(f"  ✅ send_new_sale_alert.delay called for vendor {s_args[1]}")
 
     app.dependency_overrides.clear()

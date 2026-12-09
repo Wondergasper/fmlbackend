@@ -8,7 +8,7 @@ Authentication
 - GET `/auth/me` — Get current user profile. Requires `Authorization: Bearer <token>`.
 - POST `/auth/logout` — Invalidate session (requires auth).
 - POST `/auth/send-otp` — Send a 4-digit OTP to email. Body: `email`.
-- POST `/auth/verify-otp` — Verify OTP. Body: `email`, `otp_code`.
+- POST `/auth/verify-otp` — Verify OTP. Body: `email`, `otp_code`. Success includes the database `role`, `login_url`, and `dashboard_url`. Verification does not create a login session; sign in at `login_url` before entering the dashboard.
 
 Products
 - GET `/products/` — List products (filters may be applied by query).

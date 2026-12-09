@@ -67,7 +67,7 @@ async function loadRouteHistory(orderId, token) {
 
 // 5. Connect to Real-Time WebSocket Ping Stream
 function connectTrackingSocket(orderId, token) {
-    const ws = new WebSocket(`wss://api.farmconnect.ng/ws/orders/${orderId}?token=${token}`);
+    const ws = new WebSocket(`wss://api.farmersmarketltd.com/ws/orders/${orderId}?token=${token}`);
 
     ws.onmessage = (event) => {
         const data = JSON.parse(event.data);

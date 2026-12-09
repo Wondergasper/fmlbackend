@@ -1,6 +1,6 @@
 # Farmers Market API v2.1
 
-Production-ready backend for the Farm-Connect Farmers Market platform (Nigeria).
+Production-ready backend for the Farmers Market Farmers Market platform (Nigeria).
 
 ## Quick Start
 
@@ -44,6 +44,18 @@ Copy `.env.example` to `.env` and configure all required variables:
 | `GOOGLE_MAPS_API_KEY` | No | — | Google Maps for geocoding + ETA |
 | `GOOGLE_CLIENT_ID` | No | — | Google OAuth client ID |
 | `ENVIRONMENT` | No | `development` | `development` / `production` |
+| `FRONTEND_URL` | No | `https://farmersmarketltd.com` | Base URL for email verification links and dashboards |
+
+Transactional emails use the Farmers Market name. Configure `FROM_NAME=Farmers Market`
+and a sender on the verified domain, such as `FROM_EMAIL=noreply@farmersmarketltd.com`.
+Set `FRONTEND_URL=https://farmersmarketltd.com` in the hosting environment too;
+an existing environment override takes precedence over the default.
+
+OTP emails link to `/otp-verification` with the email and role, without including
+the code. After verification, users sign in through their role's portal:
+customers `/login`, vendors `/farmer/login`, admins `/admin-login`, logistics
+staff `/logist-login`, and riders `/rider-login`. Successful login opens the
+corresponding protected dashboard.
 
 ## Project Structure
 

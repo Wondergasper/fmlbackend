@@ -123,7 +123,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Farmers Market API",
     version="2.1.0",
-    description="Backend API for the Farm-Connect Farmers Market platform (Nigeria)",
+    description="Backend API for the Farmers Market Farmers Market platform (Nigeria)",
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,

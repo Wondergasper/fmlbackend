@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     # App
     environment: str = "development"
     app_name: str = "Farmers Market API"
+    frontend_url: str = "https://farmersmarketltd.com"
     cors_origins: str = "https://farmermarket-brown.vercel.app,https://farmermarket-git-cold-gasper-wonders-projects.vercel.app,http://localhost:5173"
 
     @property

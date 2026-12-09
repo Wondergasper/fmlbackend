@@ -27,6 +27,7 @@ from middleware.auth import get_current_user
 from schemas.auth import Role, ALL_PLATFORM_ROLES, canonicalize_role, BuyerMetadata
 from database import supabase, supabase_admin
 from config import settings
+from services.frontend import role_navigation
 from services import rate_limiter as _rate_limiter
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,7 @@ from services.email import (
     send_password_reset_email,
 )
 
-ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@farmconnect.ng")
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@farmersmarketltd.com")
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -441,7 +442,7 @@ async def send_otp(payload: SendOtpRequest):
     """
     profile_res = (
         supabase_admin.table("profiles")
-        .select("id, full_name")
+        .select("id, full_name, role")
         .eq("email", payload.email)
         .execute()
     )
@@ -464,7 +465,8 @@ async def send_otp(payload: SendOtpRequest):
     # Critical OTPs wait for provider acceptance without depending on a worker.
     try:
         await run_in_threadpool(
-            send_otp_email.run, payload.email, profile.get("full_name") or "User", otp_code
+            send_otp_email.run, payload.email, profile.get("full_name") or "User", otp_code,
+            profile.get("role"),
         )
     except Exception:
         logger.error("[auth] OTP email delivery failed")
@@ -487,7 +489,7 @@ async def verify_otp(payload: VerifyOtpRequest):
     """
     profile_res = (
         supabase_admin.table("profiles")
-        .select("id, full_name, otp_code, otp_expires_at, otp_purpose, email_verified")
+        .select("id, full_name, role, otp_code, otp_expires_at, otp_purpose, email_verified")
         .eq("email", payload.email)
         .execute()
     )
@@ -501,7 +503,8 @@ async def verify_otp(payload: VerifyOtpRequest):
     await _check_otp_attempts(payload.email, "email_verification")
 
     if profile.get("email_verified"):
-        return {"message": "Email already verified.", "email": payload.email, "verified": True}
+        return {"message": "Email already verified.", "email": payload.email, "verified": True,
+                **role_navigation(profile.get("role"))}
 
     stored_code = profile.get("otp_code")
     if not stored_code:
@@ -553,7 +556,8 @@ async def verify_otp(payload: VerifyOtpRequest):
     except Exception as exc:
         logger.warning(f"[auth] Could not confirm Supabase email for {profile['id']}: {exc}")
 
-    return {"message": "Email verified successfully.", "email": payload.email, "verified": True}
+    return {"message": "Email verified successfully.", "email": payload.email, "verified": True,
+            **role_navigation(profile.get("role"))}
 
 
 # ---------------------------------------------------------------------------

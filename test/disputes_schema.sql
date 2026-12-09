@@ -1,5 +1,5 @@
 -- ============================================================================
--- Farm-Connect Dispute Resolution Audit Trail Schema
+-- Farmers Market Dispute Resolution Audit Trail Schema
 -- ============================================================================
 
 -- 1. Disputes table

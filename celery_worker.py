@@ -1,5 +1,5 @@
 """
-celery_worker.py — Celery App and Task Queue Worker Setup for Farm-Connect
+celery_worker.py — Celery App and Task Queue Worker Setup for Farmers Market
 """
 
 from celery_app import celery_app

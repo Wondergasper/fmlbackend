@@ -13,8 +13,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-FROM_EMAIL     = os.getenv("FROM_EMAIL", "noreply@farmconnect.ng")
-FROM_NAME      = os.getenv("FROM_NAME", "Farm-Connect")
+FROM_EMAIL     = os.getenv("FROM_EMAIL", "noreply@farmersmarketltd.com")
+FROM_NAME      = os.getenv("FROM_NAME", "Farmers Market")
 
 to = sys.argv[1] if len(sys.argv) > 1 else "gasperwonder@gmail.com"
 
@@ -24,7 +24,7 @@ if RESEND_API_KEY:
     payload = json.dumps({
         "from": f"{FROM_NAME} <{FROM_EMAIL}>",
         "to": [to],
-        "subject": "Farm-Connect Test — OTP: 1234",
+        "subject": "Farmers Market Test — OTP: 1234",
         "html": f"<h1>Test</h1><p>Your OTP code is: <strong>1234</strong></p>",
     }).encode("utf-8")
     try:
@@ -34,7 +34,7 @@ if RESEND_API_KEY:
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "Farm-Connect/1.0",
+                "User-Agent": "Farmers Market/1.0",
             },
             method="POST",
         )
@@ -44,7 +44,7 @@ if RESEND_API_KEY:
         body = e.read().decode()
         print(f"  [FAIL] Resend: HTTP {e.code} — {body}")
         if "domain" in body.lower():
-            print("  → Domain 'farmconnect.ng' not verified at Resend.")
+            print("  → Domain 'farmersmarketltd.com' not verified at Resend.")
             print("  → Go to https://resend.com/domains and add DNS TXT record.")
     except Exception as e:
         print(f"  [FAIL] Resend: {e}")
@@ -56,7 +56,7 @@ if SENDGRID_API_KEY and "replace" not in SENDGRID_API_KEY.lower():
     payload = json.dumps({
         "personalizations": [{"to": [{"email": to}]}],
         "from": {"email": FROM_EMAIL, "name": FROM_NAME},
-        "subject": "Farm-Connect Test — OTP: 1234",
+        "subject": "Farmers Market Test — OTP: 1234",
         "content": [{"type": "text/html", "value": "<h1>Test</h1><p>OTP: <strong>1234</strong></p>"}],
     }).encode("utf-8")
     try:
@@ -87,7 +87,7 @@ if SMTP_USER and "your" not in SMTP_USER.lower():
     from email.mime.text import MIMEText
     try:
         msg = MIMEText("<h1>Test</h1><p>OTP: <strong>1234</strong></p>", "html")
-        msg["Subject"] = "Farm-Connect Test"
+        msg["Subject"] = "Farmers Market Test"
         msg["From"] = f"{FROM_NAME} <{FROM_EMAIL}>"
         msg["To"] = to
         with smtplib.SMTP(os.getenv("SMTP_HOST","smtp.gmail.com"), 587, timeout=10) as server:

@@ -5,6 +5,9 @@ import pytest
 from fastapi import HTTPException
 from services import email as mail
 from routers import auth
+from services.frontend import role_navigation, verification_url
+from config import settings
+from urllib.parse import parse_qs, urlsplit
 
 
 @pytest.fixture
@@ -81,3 +84,63 @@ def test_send_otp_waits_for_provider_without_returning_code(profile_db):
     stored = profile_db.table.return_value.update.call_args.args[0]
     assert stored['otp_code'] == code
     assert len(code) == 6 and code.isdigit()
+
+
+@pytest.mark.parametrize('role,login,dashboard', [
+    ('customer', '/login', '/dashboard/customer'),
+    ('vendor', '/farmer/login', '/farmer/dashboard'),
+    ('admin', '/admin-login', '/dashboard/admin'),
+    ('logist', '/logist-login', '/dashboard/logist'),
+    ('rider', '/rider-login', '/dashboard/rider'),
+    ('courier', '/rider-login', '/dashboard/rider'),
+    ('driver', '/rider-login', '/dashboard/rider'),
+])
+def test_verified_accounts_receive_their_database_role_portal(profile_db, monkeypatch, role, login, dashboard):
+    monkeypatch.setattr(settings, 'frontend_url', 'https://farmersmarketltd.com')
+    profile_db.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+        {'id': 'user-1', 'role': role, 'email_verified': True}
+    ]
+    with patch.object(auth, '_check_otp_attempts'):
+        result = asyncio.run(auth.verify_otp(auth.VerifyOtpRequest(email='user@example.com', otp_code='123456')))
+    assert result['login_url'] == 'https://farmersmarketltd.com' + login
+    assert result['dashboard_url'] == 'https://farmersmarketltd.com' + dashboard
+    assert result['role'] == ('rider' if role in ('courier', 'driver') else role)
+
+
+def test_new_verification_returns_vendor_portal(profile_db, monkeypatch):
+    monkeypatch.setattr(settings, 'frontend_url', 'https://farmersmarketltd.com')
+    profile_db.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+        {'id': 'user-1', 'role': 'vendor', 'otp_code': '123456',
+         'otp_purpose': 'email_verification', 'otp_expires_at': '2999-01-01T00:00:00+00:00'}
+    ]
+    with patch.object(auth, '_check_otp_attempts'), patch.object(auth, '_clear_otp_attempts'):
+        result = asyncio.run(auth.verify_otp(auth.VerifyOtpRequest(email='user@example.com', otp_code='123456')))
+    assert result['verified'] is True
+    assert result['dashboard_url'] == 'https://farmersmarketltd.com/farmer/dashboard'
+
+
+def test_otp_email_uses_live_brand_and_encoded_verification_link(monkeypatch):
+    monkeypatch.setattr(settings, 'frontend_url', 'https://farmersmarketltd.com')
+    with patch.object(mail, 'send_email') as send:
+        mail.send_otp_email.run('farmer+test@example.com', 'Farmer', '123456', 'vendor')
+    _, subject, html = send.call_args.args
+    assert 'Farmers Market' in subject
+    assert ('Farm' + '-Connect') not in html
+    assert 'localhost' not in html
+    assert verification_url('farmer+test@example.com', 'vendor') in html
+    query = parse_qs(urlsplit(verification_url('farmer+test@example.com', 'vendor')).query)
+    assert query == {'email': ['farmer+test@example.com'], 'role': ['vendor']}
+    assert '123456' not in verification_url('farmer+test@example.com', 'vendor')
+
+
+def test_unknown_role_does_not_receive_a_privileged_dashboard():
+    assert role_navigation('unknown')['dashboard_url'] is None
+
+
+def test_send_otp_email_uses_database_role(profile_db):
+    profile_db.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+        {'id': 'user-1', 'full_name': 'Vendor', 'role': 'vendor'}
+    ]
+    with patch.object(auth.send_otp_email, 'run') as send:
+        asyncio.run(auth.send_otp(auth.SendOtpRequest(email='user@example.com')))
+    assert send.call_args.args[3] == 'vendor'

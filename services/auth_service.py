@@ -33,7 +33,7 @@ def register_user(email: str, password: str, full_name: str, role: str = "custom
         from database import supabase_admin
         from config import settings
         supabase_admin.table("profiles").update({"status": "Pending Approval"}).eq("id", user_id).execute()
-        admin_email = getattr(settings, "admin_email", "admin@farm-connect.ng")
+        admin_email = getattr(settings, "admin_email", "admin@farmersmarketltd.com")
         send_admin_new_vendor.delay(admin_email, full_name, email, user_id)
 
     if role == "customer":

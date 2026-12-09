@@ -1,4 +1,4 @@
-"""Real-life API test for Farm-Connect marketplace."""
+"""Real-life API test for Farmers Market marketplace."""
 import requests, sys, os
 from dotenv import load_dotenv
 load_dotenv()
@@ -45,7 +45,7 @@ if r:
 
 # Obtain Admin token for admin endpoints
 r_admin = requests.post(f"{BASE}/auth/login", json={
-    "email": "admin@farmconnect.ng", "password": "Test1234!"
+    "email": "admin@farmersmarketltd.com", "password": "Test1234!"
 })
 admin_token = r_admin.json().get("access_token", "") if r_admin.status_code == 200 else ""
 

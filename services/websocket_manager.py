@@ -1,5 +1,5 @@
 """
-websocket_manager.py — Centralized WebSocket Connection Manager for Farm-Connect
+websocket_manager.py — Centralized WebSocket Connection Manager for Farmers Market
 """
 
 import logging
