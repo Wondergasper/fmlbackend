@@ -98,131 +98,40 @@ class TestStorageUploadEdgeCases(unittest.TestCase):
 class TestWalletTransactionRollbackEdgeCases(unittest.TestCase):
     """Test suite for Wallet Update failures and partial transaction rollbacks."""
 
-    @patch("routers.wallet.supabase")
-    @patch("routers.wallet.supabase_admin")
-    def test_topup_wallet_partial_failure_profiles_updated_tx_logs_fail(
-        self, mock_supabase_admin, mock_supabase
-    ):
-        """
-        Empirically verify atomicity failure in topup_wallet:
-        If wallet_balance update succeeds in profiles, but wallet_transactions insert fails,
-        the balance remains updated without an audit log record.
-        """
-        mock_user = MagicMock()
-        mock_user.id = "cust-456"
-        app.dependency_overrides[get_current_user] = lambda: mock_user
-
-        mock_supabase.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [{"wallet_balance": 1000}]
-
-        mock_profile_table = MagicMock()
-        mock_profile_update = MagicMock()
-        mock_profile_table.update.return_value.eq.return_value.execute.return_value = mock_profile_update
-
-        mock_tx_table = MagicMock()
-        mock_tx_table.select.return_value.eq.return_value.execute.return_value.data = []  # idempotency check passes
-        mock_tx_table.insert.return_value.execute.side_effect = Exception("DB Insert Error: table locked or constraint failed")
-
-        def table_side_effect(table_name):
-            if table_name == "profiles":
-                return mock_profile_table
-            elif table_name == "wallet_transactions":
-                return mock_tx_table
-            return MagicMock()
-
-        mock_supabase_admin.table.side_effect = table_side_effect
-
-        payload = {"amount_kobo": 50000, "reference": "ref-12345"}
-        
-        with patch("dependencies.supabase_admin") as mock_dep_sp:
-            mock_dep_sp.table.return_value = create_mock_db_chain({"role": "customer"})
+    def test_topup_wallet_partial_failure_profiles_updated_tx_logs_fail(self):
+        """An RPC failure must not trigger any separate balance or ledger writes."""
+        import asyncio
+        from types import SimpleNamespace
+        from fastapi import BackgroundTasks, HTTPException
+        from routers import wallet
+        db=MagicMock()
+        db.rpc.return_value.execute.side_effect=RuntimeError("ledger insert failed")
+        transaction={"status":"success","reference":"pay-1","currency":"NGN","amount":10000,"metadata":{"purpose":"wallet_topup","user_id":"buyer"}}
+        with patch.object(wallet,"supabase_admin",db), patch.object(wallet,"verify_paystack_transaction",return_value=transaction):
             try:
-                response = client.post("/wallet/topup", json=payload)
-            except Exception:
-                pass
+                asyncio.run(wallet.topup_wallet(wallet.TopupRequest(amount_kobo=10000,reference="pay-1"),BackgroundTasks(),SimpleNamespace(id="buyer")))
+                self.fail("Expected a closed failure")
+            except HTTPException as exc:
+                self.assertEqual(exc.status_code,503)
+        db.table.assert_not_called()
 
-        app.dependency_overrides.clear()
-        mock_profile_table.update.assert_called_with({"wallet_balance": 51000})
-
-    @patch("routers.disputes.supabase")
-    @patch("routers.disputes.supabase_admin")
-    def test_resolve_dispute_multi_vendor_partial_rollback(
-        self, mock_supabase_admin, mock_supabase
-    ):
-        """
-        Empirically verify partial rollback vulnerability in resolve_dispute ('Release to Vendor'):
-        When resolving a dispute for an order with multiple vendors, if vendor 1 is updated,
-        but vendor 2 fails, vendor 1 retains credited funds while dispute remains unresolved.
-        """
-        mock_admin = MagicMock()
-        mock_admin.id = "admin-999"
-        app.dependency_overrides[get_current_user] = lambda: mock_admin
-
-        dispute_id = "disp-777"
-        order_id = "ord-888"
-
-        # Mock dispute record
-        mock_dispute_data = {"id": dispute_id, "order_id": order_id, "status": "Under Review"}
-        
-        # Mock order record with 2 vendors (vendor-A, vendor-B)
-        mock_order_data = {
-            "id": order_id,
-            "total_kobo": 20000,
-            "order_items": [
-                {"vendor_id": "vendor-A", "quantity": 1, "unit_price_kobo": 10000},
-                {"vendor_id": "vendor-B", "quantity": 1, "unit_price_kobo": 10000},
-            ]
-        }
-
-        # Mock select table calls
-        def supabase_table_select(table_name):
-            mock_t = MagicMock()
-            if table_name == "disputes":
-                mock_t.select.return_value.eq.return_value.execute.return_value.data = [mock_dispute_data]
-            elif table_name == "orders":
-                mock_t.select.return_value.eq.return_value.execute.return_value.data = [mock_order_data]
-            elif table_name == "profiles":
-                # Returns 0 balance for vendors
-                mock_t.select.return_value.eq.return_value.execute.return_value.data = [{"wallet_balance": 0}]
-            return mock_t
-
-        mock_supabase.table.side_effect = supabase_table_select
-
-        # Mock admin updates: vendor-A succeeds, vendor-B fails on update
-        vendor_a_updated = []
-        def admin_table_side_effect(table_name):
-            mock_t = MagicMock()
-            if table_name == "profiles":
-                def eq_side_effect(column, val):
-                    mock_eq = MagicMock()
-                    if val == "vendor-A":
-                        vendor_a_updated.append(val)
-                        mock_eq.execute.return_value.data = [{"id": "vendor-A", "wallet_balance": 10000}]
-                    elif val == "vendor-B":
-                        mock_eq.execute.return_value.data = [] # Simulates update failure (returns empty data)
-                    return mock_eq
-                mock_t.update.return_value.eq.side_effect = eq_side_effect
-            elif table_name == "wallet_transactions":
-                mock_t.insert.return_value.execute.return_value.data = [{"id": "tx-1"}]
-            return mock_t
-
-        mock_supabase_admin.table.side_effect = admin_table_side_effect
-
-        payload = {
-            "resolution_outcome": "Release to Vendor",
-            "resolution_notes": "Releasing funds to vendors after review."
-        }
-
-        with patch("dependencies.supabase_admin") as mock_dep_sp:
-            mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-            response = client.patch(f"/disputes/{dispute_id}/resolve", json=payload)
-
-        app.dependency_overrides.clear()
-        
-        # Verify result: HTTP 500 returned because vendor-B update failed
-        self.assertEqual(response.status_code, 500)
-        self.assertIn("Failed to update vendor vendor-B wallet balance", response.json()["detail"])
-        # BUT vendor-A was ALREADY updated in profiles table!
-        self.assertIn("vendor-A", vendor_a_updated)
+    def test_resolve_dispute_multi_vendor_partial_rollback(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from fastapi import HTTPException
+        from routers import disputes
+        import asyncio
+        db=MagicMock()
+        db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Release to Vendor"}
+        db.rpc.return_value.execute.side_effect=RuntimeError('recipient update failed')
+        with patch.object(disputes,"supabase_admin",db):
+            try:
+                asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Release to Vendor",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+                assert False, "Expected resolution failure"
+            except HTTPException as exc:
+                assert exc.status_code == 503
+        db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Release to Vendor","p_notes":"Reviewed"})
+        db.table.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

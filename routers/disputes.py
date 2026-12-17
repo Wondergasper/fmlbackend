@@ -473,149 +473,21 @@ async def resolve_dispute(
             detail=f"Invalid outcome. Must be one of: {valid_outcomes}"
         )
 
-    disp_res = supabase.table("disputes").select("*").eq("id", dispute_id).execute()
-    if not disp_res.data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dispute not found.")
-
-    dispute_rec = disp_res.data[0]
-    if dispute_rec.get("status") in ["Resolved", "Closed"]:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Dispute is already resolved.")
-
-    # ── Financial Reconciliation Integration ──────────────────────────────────────
-    order_id = dispute_rec.get("order_id")
-    if order_id and payload.resolution_outcome in ["Refund Buyer", "Release to Vendor", "Split"]:
-        try:
-            order_res = supabase.table("orders").select("*, order_items(*, products(vendor_id))").eq("id", order_id).execute()
-            if not order_res or not order_res.data:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Associated order not found for financial reconciliation.")
-
-            order_data = order_res.data[0]
-            customer_id = order_data.get("customer_id")
-            total_kobo = order_data.get("total_kobo", 0)
-            outcome = payload.resolution_outcome
-
-            vendor_payouts = calculate_vendor_payouts(order_data)
-
-            if outcome == "Refund Buyer":
-                if not customer_id:
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Customer ID missing on order.")
-                p_res = supabase.table("profiles").select("wallet_balance").eq("id", customer_id).execute()
-                p_data = p_res.data[0] if p_res.data else None
-                c_bal = p_data.get("wallet_balance", 0) if p_data else 0
-                new_bal = c_bal + total_kobo
-                upd = supabase_admin.table("profiles").update({"wallet_balance": new_bal}).eq("id", customer_id).execute()
-                if not upd.data:
-                    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update customer wallet balance.")
-                tx = supabase_admin.table("wallet_transactions").insert({
-                    "user_id": customer_id,
-                    "type": "Refund",
-                    "amount_kobo": total_kobo,
-                    "reference": f"dispute_refund_{dispute_id}",
-                    "status": "Success",
-                    "description": f"Dispute refund for order {order_id}: {notes_clean}"
-                }).execute()
-                if not tx.data:
-                    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to log customer refund transaction.")
-
-            elif outcome == "Release to Vendor":
-                if not vendor_payouts:
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No vendor associated with order items.")
-                for v_id, amt in vendor_payouts.items():
-                    p_res = supabase.table("profiles").select("wallet_balance").eq("id", v_id).execute()
-                    p_data = p_res.data[0] if p_res.data else None
-                    v_bal = p_data.get("wallet_balance", 0) if p_data else 0
-                    new_bal = v_bal + amt
-                    upd = supabase_admin.table("profiles").update({"wallet_balance": new_bal}).eq("id", v_id).execute()
-                    if not upd.data:
-                        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to update vendor {v_id} wallet balance.")
-                    tx = supabase_admin.table("wallet_transactions").insert({
-                        "user_id": v_id,
-                        "type": "Credit",
-                        "amount_kobo": amt,
-                        "reference": f"dispute_payout_{dispute_id}_{v_id}",
-                        "status": "Success",
-                        "description": f"Dispute payout for order {order_id}: {notes_clean}"
-                    }).execute()
-                    if not tx.data:
-                        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to log vendor {v_id} payout transaction.")
-
-            elif outcome == "Split":
-                if not customer_id or not vendor_payouts:
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing customer or vendor information for split.")
-                cust_split = total_kobo // 2
-                vendor_total_split = total_kobo - cust_split
-
-                p_cust = supabase.table("profiles").select("wallet_balance").eq("id", customer_id).execute()
-                p_cust_data = p_cust.data[0] if p_cust.data else None
-                c_bal = p_cust_data.get("wallet_balance", 0) if p_cust_data else 0
-                upd_c = supabase_admin.table("profiles").update({"wallet_balance": c_bal + cust_split}).eq("id", customer_id).execute()
-                if not upd_c.data:
-                    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update customer split wallet balance.")
-                tx_c = supabase_admin.table("wallet_transactions").insert({
-                    "user_id": customer_id,
-                    "type": "Refund",
-                    "amount_kobo": cust_split,
-                    "reference": f"dispute_split_{dispute_id}",
-                    "status": "Success",
-                    "description": f"Dispute split refund for order {order_id}"
-                }).execute()
-                if not tx_c.data:
-                    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to log customer split transaction.")
-
-                total_vendor_item_amt = sum(vendor_payouts.values()) or 1
-                for v_id, orig_amt in vendor_payouts.items():
-                    v_split = (orig_amt * vendor_total_split) // total_vendor_item_amt
-                    p_vend = supabase.table("profiles").select("wallet_balance").eq("id", v_id).execute()
-                    p_vend_data = p_vend.data[0] if p_vend.data else None
-                    v_bal = p_vend_data.get("wallet_balance", 0) if p_vend_data else 0
-                    upd_v = supabase_admin.table("profiles").update({"wallet_balance": v_bal + v_split}).eq("id", v_id).execute()
-                    if not upd_v.data:
-                        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to update vendor {v_id} split wallet balance.")
-                    tx_v = supabase_admin.table("wallet_transactions").insert({
-                        "user_id": v_id,
-                        "type": "Credit",
-                        "amount_kobo": v_split,
-                        "reference": f"dispute_split_{dispute_id}_{v_id}",
-                        "status": "Success",
-                        "description": f"Dispute split payout for order {order_id}"
-                    }).execute()
-                    if not tx_v.data:
-                        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to log vendor {v_id} split transaction.")
-
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Financial reconciliation failed: {str(exc)}"
-            )
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    update_data = {
-        "status": "Resolved",
-        "resolution_outcome": payload.resolution_outcome,
-        "resolution_notes": notes_clean,
-        "resolved_by": user.id,
-        "resolved_at": now_iso,
-        "updated_at": now_iso
-    }
-
-    res = supabase_admin.table("disputes").update(update_data).eq("id", dispute_id).execute()
-    if not res.data:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update dispute status.")
-
-    dispute_rec = res.data[0]
-
-    note_data = {
-        "dispute_id": dispute_id,
-        "user_id": user.id,
-        "sender_id": user.id,
-        "user_role": "admin",
-        "sender_role": "admin",
-        "note_text": f"[RESOLVED - Outcome: {payload.resolution_outcome}] {notes_clean}",
-        "note": f"[RESOLVED - Outcome: {payload.resolution_outcome}] {notes_clean}"
-    }
-    supabase_admin.table("dispute_notes").insert(note_data).execute()
+    from starlette.concurrency import run_in_threadpool
+    try:
+        dispute_rec = await run_in_threadpool(lambda: supabase_admin.rpc("marketplace_resolve_dispute", {
+            "p_dispute_id": dispute_id, "p_actor_id": user.id,
+            "p_outcome": payload.resolution_outcome, "p_notes": notes_clean,
+        }).execute().data)
+    except Exception as exc:
+        message = str(exc)
+        if "not found" in message:
+            raise HTTPException(404, "Dispute or order not found.") from None
+        if "Access denied" in message:
+            raise HTTPException(403, "Access denied.") from None
+        if "already settled" in message or "already resolved" in message:
+            raise HTTPException(409, "Order already settled or dispute already resolved; manual reconciliation required.") from None
+        raise HTTPException(503, "Dispute resolution could not be completed; no changes were committed.") from None
 
     # In-app persistent notifications for customer and vendors
     order_id = dispute_rec.get("order_id")

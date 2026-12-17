@@ -1,411 +1,138 @@
-"""
-wallet.py — Customer wallet routes for Farmers Market API
-
-Endpoints:
-  GET  /wallet/balance    — Get the authenticated customer's wallet balance
-  POST /wallet/topup      — Top up the wallet by a given amount
-  GET  /wallet/history    — Get wallet transaction history
-"""
-
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, field_validator
+"""Verified, idempotent wallet funding and payout requests."""
+import logging
+import re
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from dependencies import get_current_user, require_role
-from database import supabase, supabase_admin
+from database import supabase_admin
 from services.email import send_wallet_topup_receipt
 from services.notification_service import create_notification
-from services.payments import (
-    initialize_paystack_transaction,
-    verify_paystack_transaction,
-    verify_paystack_webhook_signature,
-)
+from services.payments import initialize_paystack_transaction, verify_paystack_transaction, verify_paystack_webhook_signature
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/wallet", tags=["wallet"])
-
-# Limits (in kobo)
-MIN_TOPUP_KOBO = 100_00      # ₦100 minimum top-up
-MAX_TOPUP_KOBO = 500_000_00  # ₦500,000 maximum per transaction
-
-
-# ---------------------------------------------------------------------------
-# Request / Response Models
-# ---------------------------------------------------------------------------
+MIN_TOPUP_KOBO = 10_000
+MAX_TOPUP_KOBO = 50_000_000
 
 class TopupRequest(BaseModel):
-    amount_kobo: int   # Amount to add (in kobo, e.g. 500000 = ₦5,000)
-    reference: str     # Payment gateway transaction reference
+    amount_kobo: int = Field(strict=True, ge=MIN_TOPUP_KOBO, le=MAX_TOPUP_KOBO)
+    reference: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._=-]+$")
 
-    @field_validator("amount_kobo")
-    @classmethod
-    def validate_amount(cls, v):
-        if v < MIN_TOPUP_KOBO:
-            raise ValueError(f"Minimum top-up is ₦{MIN_TOPUP_KOBO // 100:,}")
-        if v > MAX_TOPUP_KOBO:
-            raise ValueError(f"Maximum top-up per transaction is ₦{MAX_TOPUP_KOBO // 100:,}")
-        return v
+class PaystackInitRequest(BaseModel):
+    amount_kobo: int = Field(strict=True, ge=MIN_TOPUP_KOBO, le=MAX_TOPUP_KOBO)
 
+def wallet_change(user_id, amount, reference, kind, description):
+    try:
+        return supabase_admin.rpc("wallet_apply", {
+            "p_user_id": user_id, "p_amount": amount, "p_reference": reference,
+            "p_kind": kind, "p_description": description,
+        }).execute().data
+    except Exception as exc:
+        message = str(exc)
+        if "Insufficient wallet balance" in message:
+            raise HTTPException(402, "Insufficient wallet balance.") from None
+        if "Reference conflict" in message:
+            raise HTTPException(409, "Payment reference already used for another operation.") from None
+        logger.error("Wallet operation failed: %s", type(exc).__name__)
+        raise HTTPException(503, "Wallet operation could not be completed. Retry with the same reference.") from None
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+async def notify_topup(user_id, amount, reference, balance):
+    # Notification failures never change the outcome of a committed payment.
+    try:
+        result = await run_in_threadpool(lambda: supabase_admin.table("profiles").select("email, full_name").eq("id", user_id).execute())
+        if result.data:
+            profile = result.data[0]
+            await run_in_threadpool(lambda: send_wallet_topup_receipt.delay(
+                email=profile.get("email", ""), name=profile.get("full_name", "Customer"),
+                amount_kobo=amount, reference=reference, new_balance_kobo=balance))
+        await create_notification(user_id=user_id, title="Wallet Credited",
+            message=f"NGN {amount / 100:,.2f} added to your wallet.", type="wallet", link="/dashboard/wallet",
+            metadata={"amount_kobo": amount, "reference": reference, "new_balance_kobo": balance})
+    except Exception as exc:
+        logger.warning("Wallet notification failed: %s", type(exc).__name__)
+
+async def process_payment(reference, user_id, expected_amount, background_tasks):
+    if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9._=-]{1,200}", reference):
+        raise HTTPException(400, "Invalid payment reference.")
+    try:
+        txn = await run_in_threadpool(verify_paystack_transaction, reference)
+    except Exception:
+        raise HTTPException(502, "Payment provider is temporarily unavailable.") from None
+    metadata = txn.get("metadata")
+    if txn.get("status") != "success":
+        raise HTTPException(402, "Payment not successful.")
+    if not isinstance(metadata, dict) or metadata.get("purpose") != "wallet_topup" or metadata.get("user_id") != user_id:
+        raise HTTPException(400, "Payment metadata does not match user.")
+    amount = txn.get("amount")
+    if (txn.get("reference") != reference or txn.get("currency") != "NGN"
+            or type(amount) is not int or not MIN_TOPUP_KOBO <= amount <= MAX_TOPUP_KOBO
+            or (expected_amount is not None and amount != expected_amount)):
+        raise HTTPException(400, "Payment reference, currency or amount does not match.")
+    result = await run_in_threadpool(wallet_change, user_id, amount, reference, "TopUp", "Verified Paystack top-up")
+    balance = result["new_balance_kobo"]
+    if result["applied"]:
+        background_tasks.add_task(notify_topup, user_id, amount, reference, balance)
+    return {"message": "Payment verified and wallet updated.", "amount_added_kobo": amount if result["applied"] else 0,
+            "new_balance_kobo": balance, "new_balance_naira": balance / 100, "formatted": f"NGN {balance / 100:,.2f}", "applied": result["applied"]}
+
+@router.post("/topup")
+@router.post("/paystack/verify")
+async def topup_wallet(payload: TopupRequest, background_tasks: BackgroundTasks, user=Depends(require_role(["customer"]))):
+    return await process_payment(payload.reference, user.id, payload.amount_kobo, background_tasks)
+
+# Backward-compatible function name for callers importing the verification handler.
+verify_paystack_topup = topup_wallet
+
+@router.post("/paystack/init")
+async def init_paystack_topup(payload: PaystackInitRequest, user=Depends(require_role(["customer"]))):
+    profile = await run_in_threadpool(lambda: supabase_admin.table("profiles").select("email").eq("id", user.id).execute())
+    if not profile.data:
+        raise HTTPException(404, "Profile not found.")
+    try:
+        data = await run_in_threadpool(initialize_paystack_transaction, profile.data[0]["email"], payload.amount_kobo, user.id)
+    except Exception:
+        raise HTTPException(502, "Payment provider is temporarily unavailable.") from None
+    return {key: data.get(key) for key in ("authorization_url", "access_code", "reference")}
+
+@router.post("/paystack/webhook")
+async def paystack_webhook(request: Request, background_tasks: BackgroundTasks):
+    if not verify_paystack_webhook_signature(request.headers.get("x-paystack-signature", ""), await request.body()):
+        raise HTTPException(401, "Invalid webhook signature.")
+    try:
+        event = await request.json()
+        data = event.get("data") or {}
+        metadata = data.get("metadata") or {}
+        if event.get("event") != "charge.success" or not isinstance(metadata, dict) or metadata.get("purpose") != "wallet_topup":
+            return {"received": True}
+        reference, user_id = data.get("reference"), metadata.get("user_id")
+        if not isinstance(reference, str) or not reference or not isinstance(user_id, str) or not user_id:
+            raise ValueError()
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(400, "Invalid payment event.") from None
+    await process_payment(reference, user_id, None, background_tasks)
+    return {"received": True}
+
+@router.post("/payout")
+async def request_payout(payload: TopupRequest, user=Depends(require_role(["vendor", "rider", "driver", "courier"]))):
+    profile = await run_in_threadpool(lambda: supabase_admin.table("profiles").select("bank_name, account_number, account_name").eq("id", user.id).execute())
+    if not profile.data:
+        raise HTTPException(404, "Profile not found.")
+    if not all(profile.data[0].get(key) for key in ("bank_name", "account_number", "account_name")):
+        raise HTTPException(400, "Configure your bank details before requesting a payout.")
+    result = await run_in_threadpool(wallet_change, user.id, -payload.amount_kobo, payload.reference, "Payout", "Bank payout request")
+    return {"message": "Payout request submitted successfully.", "amount_kobo": payload.amount_kobo,
+            "new_balance_kobo": result["new_balance_kobo"], "status": "Pending", "applied": result["applied"]}
 
 @router.get("/balance")
 async def get_balance(user=Depends(get_current_user)):
-    """
-    Return the current wallet balance for the authenticated user.
-    """
-    profile_res = (
-        supabase.table("profiles")
-        .select("wallet_balance")
-        .eq("id", user.id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if not profile_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-
-    balance_kobo = profile_data.get("wallet_balance", 0)
-    return {
-        "balance_kobo": balance_kobo,
-        "balance_naira": balance_kobo / 100,
-        "formatted": f"₦{balance_kobo / 100:,.2f}",
-    }
-
-
-class PaystackInitRequest(BaseModel):
-    amount_kobo: int
-
-    @field_validator("amount_kobo")
-    @classmethod
-    def validate_amount(cls, v):
-        if v < MIN_TOPUP_KOBO:
-            raise ValueError(f"Minimum top-up is ₦{MIN_TOPUP_KOBO // 100:,}")
-        if v > MAX_TOPUP_KOBO:
-            raise ValueError(f"Maximum top-up per transaction is ₦{MAX_TOPUP_KOBO // 100:,}")
-        return v
-
-
-@router.post("/topup")
-async def topup_wallet(
-    payload: TopupRequest,
-    user=Depends(require_role(["customer"]))
-):
-    """
-    Credit the customer's wallet by the specified amount.
-    Checks for duplicate references to prevent double-credit (idempotent).
-    """
-    # Check duplicate reference (idempotency)
-    existing_tx = (
-        supabase_admin.table("wallet_transactions")
-        .select("id")
-        .eq("reference", payload.reference)
-        .execute()
-    )
-    if existing_tx.data:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This transaction was already processed."
-        )
-
-    # Fetch current balance
-    profile_res = (
-        supabase.table("profiles")
-        .select("wallet_balance")
-        .eq("id", user.id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if not profile_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-
-    current_balance = profile_data.get("wallet_balance", 0)
-    new_balance = current_balance + payload.amount_kobo
-
-    # Update balance (admin client to bypass RLS)
-    supabase_admin.table("profiles").update({"wallet_balance": new_balance}).eq("id", user.id).execute()
-
-    # Log the transaction
-    tx_data = {
-        "user_id": user.id,
-        "type": "TopUp",
-        "amount_kobo": payload.amount_kobo,
-        "reference": payload.reference,
-        "status": "Success",
-        "description": f"Wallet top-up via payment reference {payload.reference}",
-    }
-    supabase_admin.table("wallet_transactions").insert(tx_data).execute()
-
-    # ── Email notification ────────────────────────────────────────────────
-    cust_res = (
-        supabase.table("profiles")
-        .select("email, full_name")
-        .eq("id", user.id)
-        .execute()
-    )
-    cust_data = cust_res.data[0] if cust_res.data else None
-    if cust_data:
-        send_wallet_topup_receipt.delay(
-            cust_data.get("email", ""),
-            cust_data.get("full_name", "Customer"),
-            payload.amount_kobo,
-            payload.reference,
-            new_balance,
-        )
-
-    # In-app persistent notification for customer
-    await create_notification(
-        user_id=user.id,
-        title="Wallet Credited",
-        message=f"₦{payload.amount_kobo / 100:,.2f} added to your wallet.",
-        type="wallet",
-        link="/dashboard/wallet",
-        metadata={"amount_kobo": payload.amount_kobo, "reference": payload.reference, "new_balance_kobo": new_balance},
-    )
-
-    return {
-        "message": "Wallet topped up successfully.",
-        "amount_added_kobo": payload.amount_kobo,
-        "new_balance_kobo": new_balance,
-        "new_balance_naira": new_balance / 100,
-        "formatted": f"₦{new_balance / 100:,.2f}",
-    }
-
-
-@router.post("/paystack/init")
-async def init_paystack_topup(
-    payload: PaystackInitRequest,
-    user=Depends(require_role(["customer"]))
-):
-    """Initialize a Paystack transaction for a wallet top-up."""
-    profile_res = (
-        supabase.table("profiles")
-        .select("email")
-        .eq("id", user.id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if not profile_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-
-    try:
-        init_data = initialize_paystack_transaction(profile_data["email"], payload.amount_kobo, user.id)
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
-
-    return {
-        "authorization_url": init_data.get("authorization_url"),
-        "access_code": init_data.get("access_code"),
-        "reference": init_data.get("reference"),
-    }
-
-
-@router.post("/paystack/verify")
-async def verify_paystack_topup(payload: TopupRequest, user=Depends(require_role(["customer"]))):
-    """Verify Paystack transaction and credit wallet on success."""
-    try:
-        txn = verify_paystack_transaction(payload.reference)
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
-
-    if txn.get("status") != "success":
-        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="Payment not successful.")
-
-    metadata = txn.get("metadata") or {}
-    if metadata.get("purpose") != "wallet_topup" or metadata.get("user_id") != user.id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment metadata does not match user.")
-
-    amount_kobo = txn.get("amount", 0)
-    profile_res = (
-        supabase.table("profiles")
-        .select("wallet_balance")
-        .eq("id", user.id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if not profile_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-
-    new_balance = profile_data.get("wallet_balance", 0) + amount_kobo
-    supabase_admin.table("profiles").update({"wallet_balance": new_balance}).eq("id", user.id).execute()
-    supabase_admin.table("wallet_transactions").insert({
-        "user_id": user.id,
-        "type": "TopUp",
-        "amount_kobo": amount_kobo,
-        "reference": payload.reference,
-        "status": "Success",
-        "description": "Wallet top-up via Paystack",
-    }).execute()
-
-    cust_res = (
-        supabase.table("profiles")
-        .select("email, full_name")
-        .eq("id", user.id)
-        .execute()
-    )
-    cust_data = cust_res.data[0] if cust_res.data else None
-    if cust_data:
-        send_wallet_topup_receipt.delay(
-            cust_data.get("email", ""),
-            cust_data.get("full_name", "Customer"),
-            amount_kobo,
-            payload.reference,
-            new_balance,
-        )
-
-    # In-app persistent notification for customer
-    await create_notification(
-        user_id=user.id,
-        title="Wallet Credited",
-        message=f"₦{amount_kobo / 100:,.2f} added to your wallet via Paystack.",
-        type="wallet",
-        link="/dashboard/wallet",
-        metadata={"amount_kobo": amount_kobo, "reference": payload.reference, "new_balance_kobo": new_balance},
-    )
-
-    return {
-        "message": "Payment verified and wallet updated.",
-        "new_balance_kobo": new_balance,
-        "new_balance_naira": new_balance / 100,
-    }
-
-
-@router.post("/paystack/webhook")
-async def paystack_webhook(request: Request):
-    """Handle Paystack webhook callbacks for transaction verification."""
-    raw_body = await request.body()
-    signature = request.headers.get("x-paystack-signature", "")
-    if not verify_paystack_webhook_signature(signature, raw_body):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature.")
-
-    event = await request.json()
-    if event.get("event") != "charge.success":
-        return {"received": True}
-
-    data = event.get("data", {})
-    reference = data.get("reference")
-    metadata = data.get("metadata", {})
-    if metadata.get("purpose") != "wallet_topup":
-        return {"received": True}
-
-    user_id = metadata.get("user_id")
-    amount_kobo = data.get("amount", 0)
-    if not user_id or amount_kobo <= 0:
-        return {"received": True}
-
-    profile_res = (
-        supabase.table("profiles")
-        .select("wallet_balance")
-        .eq("id", user_id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if profile_data:
-        new_balance = profile_data.get("wallet_balance", 0) + amount_kobo
-        supabase_admin.table("profiles").update({"wallet_balance": new_balance}).eq("id", user_id).execute()
-        supabase_admin.table("wallet_transactions").insert({
-            "user_id": user_id,
-            "type": "TopUp",
-            "amount_kobo": amount_kobo,
-            "reference": reference,
-            "status": "Success",
-            "description": "Wallet top-up via Paystack webhook",
-        }).execute()
-
-        # Send wallet topup email notification
-        try:
-            cust_res = supabase_admin.table("profiles").select("email, full_name").eq("id", user_id).execute()
-            if cust_res.data:
-                cust_email = cust_res.data[0].get("email")
-                cust_name = cust_res.data[0].get("full_name", "Customer")
-                if cust_email:
-                    send_wallet_topup_receipt.delay(cust_email, cust_name, amount_kobo, new_balance, reference)
-        except Exception as exc:
-            logger.warning(f"[wallet] Webhook top-up receipt email failed: {exc}")
-
-    return {"received": True}
-
-
-@router.post("/payout")
-async def request_payout(
-    payload: TopupRequest,
-    user=Depends(require_role(["vendor", "rider", "driver", "courier"]))
-):
-    """
-    Vendor or Courier/Rider: Request a payout of available wallet balance to their bank account.
-    Deducts the requested amount from the user's wallet and logs the transaction.
-    """
-    # Fetch current balance
-    profile_res = (
-        supabase.table("profiles")
-        .select("wallet_balance, bank_name, account_number, account_name, role")
-        .eq("id", user.id)
-        .execute()
-    )
-    profile_data = profile_res.data[0] if profile_res.data else None
-    if not profile_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-
-    current_balance = profile_data.get("wallet_balance", 0)
-    role = (profile_data.get("role") or getattr(user, "role", "vendor")).lower()
-
-    if payload.amount_kobo <= 0:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payout amount.")
-    if payload.amount_kobo > current_balance:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Insufficient balance. Available: ₦{current_balance / 100:,.2f}, Requested: ₦{payload.amount_kobo / 100:,.2f}"
-        )
-
-    bank_info = {
-        "bank_name": profile_data.get("bank_name"),
-        "account_number": profile_data.get("account_number"),
-        "account_name": profile_data.get("account_name"),
-    }
-    if not all(bank_info.values()):
-        if role in ("rider", "driver", "courier"):
-            bank_info = {
-                "bank_name": bank_info["bank_name"] or "Courier Settlement Bank",
-                "account_number": bank_info["account_number"] or "****0000",
-                "account_name": bank_info["account_name"] or "Verified Courier",
-            }
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Bank details not configured. Please update your bank information in settings before requesting a payout."
-            )
-
-    new_balance = current_balance - payload.amount_kobo
-    supabase_admin.table("profiles").update({"wallet_balance": new_balance}).eq("id", user.id).execute()
-
-    tx_data = {
-        "user_id": user.id,
-        "type": "Payout",
-        "amount_kobo": payload.amount_kobo,
-        "reference": payload.reference,
-        "status": "Pending",
-        "description": f"Payout request to {bank_info['bank_name']} ({bank_info['account_number']})",
-    }
-    supabase_admin.table("wallet_transactions").insert(tx_data).execute()
-
-    return {
-        "message": "Payout request submitted successfully.",
-        "amount_kobo": payload.amount_kobo,
-        "amount_naira": payload.amount_kobo / 100,
-        "new_balance_kobo": new_balance,
-        "status": "Pending",
-    }
-
+    result = await run_in_threadpool(lambda: supabase_admin.table("profiles").select("wallet_balance").eq("id", user.id).execute())
+    if not result.data:
+        raise HTTPException(404, "Profile not found.")
+    balance = result.data[0].get("wallet_balance", 0)
+    return {"balance_kobo": balance, "balance_naira": balance / 100, "formatted": f"NGN {balance / 100:,.2f}"}
 
 @router.get("/history")
 async def get_wallet_history(user=Depends(get_current_user)):
-    """
-    Return the transaction history for the authenticated user's wallet.
-    """
-    res = (
-        supabase.table("wallet_transactions")
-        .select("*")
-        .eq("user_id", user.id)
-        .order("created_at", desc=True)
-        .limit(50)
-        .execute()
-    )
-    return res.data or []
+    result = await run_in_threadpool(lambda: supabase_admin.table("wallet_transactions").select("*").eq("user_id", user.id).order("created_at", desc=True).limit(50).execute())
+    return result.data or []

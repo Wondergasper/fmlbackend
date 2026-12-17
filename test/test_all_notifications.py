@@ -464,79 +464,54 @@ def test_11_order_cancelled_triggers_email(mock_dep_sp, mock_delay, mock_admin, 
 # ============================================================================
 # 12. WALLET — Topup → send_wallet_topup_receipt
 # ============================================================================
-@patch("routers.wallet.supabase")
-@patch("routers.wallet.supabase_admin")
-@patch("routers.wallet.send_wallet_topup_receipt.delay")
-@patch("dependencies.supabase_admin")
-def test_12_wallet_topup_triggers_receipt_email(mock_dep_sp, mock_delay, mock_admin, mock_sp):
-    """POST /wallet/topup → send_wallet_topup_receipt.delay"""
-    app.dependency_overrides[get_current_user] = lambda: CUSTOMER
-
-    mock_dep_sp.table.return_value = mock_db({"role": "customer"})
-
-    # Mock idempotency check (return empty = no duplicate)
-    mock_admin.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
-
-    def sp_side_effect(table):
-        if table == "profiles":
-            return mock_db({"wallet_balance": 100000, "email": "gasperwonder@gmail.com", "full_name": "Gasper Wonder"})
-        return mock_db([])
-    mock_sp.table.side_effect = sp_side_effect
-
-    def admin_side_effect(table):
-        if table == "wallet_transactions":
-            return mock_db([])
-        if table == "profiles":
-            return mock_db({"wallet_balance": 150000, "email": "", "full_name": ""})
-        return mock_db([])
-    mock_admin.table.side_effect = admin_side_effect
-
-    payload = {"amount_kobo": 50000, "reference": "ref-topup-001"}
-    resp = client.post("/wallet/topup", json=payload)
-    assert resp.status_code == 200, resp.text
-
-    mock_delay.assert_called_once()
-    args = mock_delay.call_args[0]
-    assert args[0] == "gasperwonder@gmail.com"
-    assert args[1] == "Gasper Wonder"
-    assert args[2] == 50000
-    assert args[3] == "ref-topup-001"
-    print("  ✅ send_wallet_topup_receipt.delay called with correct args")
-    app.dependency_overrides.clear()
+def test_12_wallet_topup_triggers_receipt_email(monkeypatch):
+    from types import SimpleNamespace
+    from routers import wallet
+    from middleware.auth import get_current_user
+    from main import app
+    from fastapi.testclient import TestClient
+    from unittest.mock import MagicMock, AsyncMock
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="buyer")
+    db=MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.execute.return_value.data=[{"role":"customer","status":"Active","email":"buyer@example.com","full_name":"Buyer"}]
+    db.rpc.return_value.execute.return_value.data={"applied":True,"new_balance_kobo":20000}
+    monkeypatch.setattr(wallet,"supabase_admin",db)
+    monkeypatch.setattr("dependencies.supabase_admin",db)
+    monkeypatch.setattr(wallet,"verify_paystack_transaction",lambda _: {"status":"success","reference":"pay-1","currency":"NGN","amount":10000,"metadata":{"purpose":"wallet_topup","user_id":"buyer"}})
+    receipt=MagicMock()
+    monkeypatch.setattr(wallet.send_wallet_topup_receipt,"delay",receipt)
+    monkeypatch.setattr(wallet,"create_notification",AsyncMock())
+    try:
+        response=TestClient(app).post("/wallet/topup",json={"amount_kobo":10000,"reference":"pay-1"})
+        assert response.status_code==200
+        receipt.assert_called_once_with(email="buyer@example.com",name="Buyer",amount_kobo=10000,reference="pay-1",new_balance_kobo=20000)
+    finally:
+        app.dependency_overrides.clear()
 
 
 # ============================================================================
 # 13. WALLET — Paystack verify → send_wallet_topup_receipt
 # ============================================================================
-@patch("routers.wallet.supabase")
-@patch("routers.wallet.supabase_admin")
-@patch("routers.wallet.send_wallet_topup_receipt.delay")
-@patch("routers.wallet.verify_paystack_transaction")
-@patch("dependencies.supabase_admin")
-def test_13_paystack_verify_triggers_receipt_email(mock_dep_sp, mock_verify, mock_delay, mock_admin, mock_sp):
-    """POST /wallet/paystack/verify → send_wallet_topup_receipt.delay"""
-    app.dependency_overrides[get_current_user] = lambda: CUSTOMER
-
-    mock_dep_sp.table.return_value = mock_db({"role": "customer"})
-    mock_verify.return_value = {
-        "status": "success",
-        "amount": 75000,
-        "metadata": {"purpose": "wallet_topup", "user_id": CUSTOMER.id},
-    }
-
-    def sp_side_effect(table):
-        if table == "profiles":
-            return mock_db({"wallet_balance": 200000, "email": "gasperwonder@gmail.com", "full_name": "Gasper Wonder"})
-        return mock_db([])
-    mock_sp.table.side_effect = sp_side_effect
-
-    payload = {"amount_kobo": 75000, "reference": "paystack-ref-001"}
-    resp = client.post("/wallet/paystack/verify", json=payload)
-    assert resp.status_code == 200, resp.text
-
-    mock_delay.assert_called_once()
-    args = mock_delay.call_args[0]
-    assert args[0] == "gasperwonder@gmail.com"
-    assert args[1] == "Gasper Wonder"
-    print("  ✅ send_wallet_topup_receipt (Paystack) called with correct args")
-    app.dependency_overrides.clear()
+def test_13_paystack_verify_triggers_receipt_email(monkeypatch):
+    from types import SimpleNamespace
+    from routers import wallet
+    from middleware.auth import get_current_user
+    from main import app
+    from fastapi.testclient import TestClient
+    from unittest.mock import MagicMock, AsyncMock
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="buyer")
+    db=MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.execute.return_value.data=[{"role":"customer","status":"Active","email":"buyer@example.com","full_name":"Buyer"}]
+    db.rpc.return_value.execute.return_value.data={"applied":True,"new_balance_kobo":20000}
+    monkeypatch.setattr(wallet,"supabase_admin",db)
+    monkeypatch.setattr("dependencies.supabase_admin",db)
+    monkeypatch.setattr(wallet,"verify_paystack_transaction",lambda _: {"status":"success","reference":"pay-1","currency":"NGN","amount":10000,"metadata":{"purpose":"wallet_topup","user_id":"buyer"}})
+    receipt=MagicMock()
+    monkeypatch.setattr(wallet.send_wallet_topup_receipt,"delay",receipt)
+    monkeypatch.setattr(wallet,"create_notification",AsyncMock())
+    try:
+        response=TestClient(app).post("/wallet/paystack/verify",json={"amount_kobo":10000,"reference":"pay-1"})
+        assert response.status_code==200
+        receipt.assert_called_once_with(email="buyer@example.com",name="Buyer",amount_kobo=10000,reference="pay-1",new_balance_kobo=20000)
+    finally:
+        app.dependency_overrides.clear()

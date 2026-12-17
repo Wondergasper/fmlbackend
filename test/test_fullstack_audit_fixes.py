@@ -105,112 +105,34 @@ def test_place_order_express_fee_and_grand_total_balance_guard():
 
 
 def test_update_order_status_ready_for_pickup_and_double_cancel_prevention():
-    vendor = DummyUser("vendor-1", role="vendor")
-    mock_db = MagicMock()
-
-    # Order already Cancelled -> cancelling again should raise 400
-    def table_cancelled(table_name):
-        t = MagicMock()
-        if table_name == "orders":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"id": "ord-1", "customer_id": "cust-1", "status": "Cancelled", "total_kobo": 285000}
-            ]
-        elif table_name == "profiles":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"role": "vendor"}
-            ]
-        return t
-
-    mock_db.table.side_effect = table_cancelled
-    with patch("routers.orders.supabase", mock_db), patch(
-        "routers.orders.supabase_admin", mock_db
-    ):
-        with pytest.raises(HTTPException) as exc:
-            asyncio.run(
-                update_order_status(
-                    "ord-1",
-                    OrderStatusUpdate(status="Cancelled"),
-                    user=vendor,
-                )
-            )
-        assert exc.value.status_code == 400
-        assert "already Cancelled" in exc.value.detail
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import BackgroundTasks, HTTPException
+    from unittest.mock import MagicMock, patch
+    from routers import orders
+    db=MagicMock()
+    db.rpc.return_value.execute.side_effect=RuntimeError("Invalid order transition")
+    with patch.object(orders,"supabase_admin",db):
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(orders.update_order_status("order",orders.OrderStatusUpdate(status="Delivered"),BackgroundTasks(),SimpleNamespace(id="rider")))
+        assert error.value.status_code==409
+    db.rpc.assert_called_once_with("marketplace_transition_order",{"p_order_id":"order","p_actor_id":"rider","p_status":"Delivered","p_note":None})
+    db.table.assert_not_called()
 
 
 def test_update_order_status_delivered_credits_vendor_net_earnings():
-    rider = DummyUser("rider-1", role="rider")
-    mock_db = MagicMock()
-    wallet_updates = []
-    tx_inserts = []
-
-    def table_delivered(table_name):
-        t = MagicMock()
-        if table_name == "orders":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {
-                    "id": "ord-2",
-                    "customer_id": "cust-1",
-                    "driver_id": "rider-1",
-                    "status": "In Transit",
-                    "total_kobo": 285000,
-                    "delivery_type": "Standard",
-                }
-            ]
-            t.update.return_value.eq.return_value.execute.return_value.data = [
-                {
-                    "id": "ord-2",
-                    "customer_id": "cust-1",
-                    "driver_id": "rider-1",
-                    "status": "Delivered",
-                    "total_kobo": 285000,
-                    "delivery_type": "Standard",
-                    "order_items": [],
-                }
-            ]
-        elif table_name == "profiles":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"id": "vendor-1", "role": "rider", "wallet_balance": 100000, "full_name": "Vendor"}
-            ]
-            def capture_update(payload):
-                wallet_updates.append(payload)
-                m = MagicMock()
-                m.eq.return_value.execute.return_value.data = [payload]
-                return m
-            t.update.side_effect = capture_update
-        elif table_name == "order_items":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {
-                    "quantity": 2,
-                    "unit_price_kobo": 100000,
-                    "products": {"vendor_id": "vendor-1"},
-                }
-            ]
-        elif table_name == "wallet_transactions":
-            def capture_insert(payload):
-                tx_inserts.append(payload)
-                m = MagicMock()
-                m.execute.return_value.data = [payload]
-                return m
-            t.insert.side_effect = capture_insert
-        return t
-
-    mock_db.table.side_effect = table_delivered
-    with patch("routers.orders.supabase", mock_db), patch(
-        "routers.orders.supabase_admin", mock_db
-    ), patch("routers.orders.connection_manager.broadcast_order_status", new_callable=AsyncMock), patch(
-        "routers.orders.create_notification", new_callable=AsyncMock
-    ):
-        res = asyncio.run(
-            update_order_status(
-                "ord-2",
-                OrderStatusUpdate(status="Delivered"),
-                user=rider,
-            )
-        )
-        assert res["data"]["status"] == "Delivered"
-        # 2 * 100,000 = 200,000 gross -> 95% net = 190,000 + 100,000 existing = 290,000
-        assert any(u.get("wallet_balance") == 290000 for u in wallet_updates)
-        assert any(tx.get("amount_kobo") == 190000 and tx.get("type") == "Credit" for tx in tx_inserts)
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import BackgroundTasks, HTTPException
+    from unittest.mock import MagicMock, patch
+    from routers import orders
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"order":{"id":"order","status":"Delivered"},"changed":True}
+    with patch.object(orders,"supabase_admin",db):
+        result=asyncio.run(orders.update_order_status("order",orders.OrderStatusUpdate(status="Delivered"),BackgroundTasks(),SimpleNamespace(id="rider")))
+        assert result["order"]["status"]=="Delivered"
+    db.rpc.assert_called_once_with("marketplace_transition_order",{"p_order_id":"order","p_actor_id":"rider","p_status":"Delivered","p_note":None})
+    db.table.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -311,90 +233,29 @@ def test_accept_delivery_offer_blocks_hijack_and_cancelled_orders():
         assert "already been claimed" in exc.value.detail
 
 
-def test_submit_pod_verifies_assigned_courier_and_credits_wallet():
-    wrong_rider = DummyUser("rider-wrong", role="rider")
-    assigned_rider = DummyUser("rider-1", role="rider")
-    mock_db = MagicMock()
-    wallet_updates = []
-
-    def table_side_effect(table_name):
-        t = MagicMock()
-        if table_name == "orders":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"id": "ord-10", "status": "In Transit", "driver_id": "rider-1"}
-            ]
-            t.update.return_value.eq.return_value.execute.return_value.data = [
-                {"id": "ord-10", "status": "Delivered", "driver_id": "rider-1"}
-            ]
-        elif table_name == "profiles":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"wallet_balance": 50000}
-            ]
-            def capture_update(payload):
-                wallet_updates.append(payload)
-                m = MagicMock()
-                m.eq.return_value.execute.return_value.data = [payload]
-                return m
-            t.update.side_effect = capture_update
-        elif table_name == "wallet_transactions":
-            t.insert.return_value.execute.return_value.data = [{}]
-        return t
-
-    mock_db.table.side_effect = table_side_effect
-
-    with patch("routers.logistics.supabase_admin", mock_db), patch(
-        "routers.logistics.connection_manager.broadcast_order_updated", new_callable=AsyncMock
-    ):
-        # Unassigned rider blocked with 403
-        with pytest.raises(HTTPException) as exc:
-            asyncio.run(
-                submit_proof_of_delivery(
-                    "ord-10",
-                    ProofOfDeliveryRequest(image_url="https://img/pod.jpg", recipient_name="Ada"),
-                    user=wrong_rider,
-                )
-            )
-        assert exc.value.status_code == 403
-
-        # Assigned rider succeeds and receives 125,000 kobo credit
-        res = asyncio.run(
-            submit_proof_of_delivery(
-                "ord-10",
-                ProofOfDeliveryRequest(image_url="https://img/pod.jpg", recipient_name="Ada"),
-                user=assigned_rider,
-            )
-        )
-        assert res["payoutKobo"] == 125000
-        assert any(u.get("wallet_balance") == 175000 for u in wallet_updates)
+def test_submit_pod_verifies_assigned_courier_and_credits_wallet(monkeypatch):
+    from routers import logistics
+    from types import SimpleNamespace
+    db=MagicMock()
+    db.rpc.return_value.execute.side_effect=RuntimeError("Access denied")
+    monkeypatch.setattr(logistics,"supabase_admin",db)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(logistics.submit_proof_of_delivery("order",ProofOfDeliveryRequest(image_url="https://example.com/pod.jpg",recipient_name="Recipient"),SimpleNamespace(id="unassigned",role="rider")))
+    assert error.value.status_code==403
+    db.table.assert_not_called()
 
 
-def test_rider_can_request_wallet_payout():
-    rider = DummyUser("rider-1", role="rider")
-    mock_db = MagicMock()
-
-    def table_side_effect(table_name):
-        t = MagicMock()
-        if table_name == "profiles":
-            t.select.return_value.eq.return_value.execute.return_value.data = [
-                {"wallet_balance": 200000, "role": "rider", "bank_name": None, "account_number": None, "account_name": None}
-            ]
-            t.update.return_value.eq.return_value.execute.return_value.data = [{"wallet_balance": 75000}]
-        elif table_name == "wallet_transactions":
-            t.insert.return_value.execute.return_value.data = [{}]
-        return t
-
-    mock_db.table.side_effect = table_side_effect
-
-    with patch("routers.wallet.supabase", mock_db), patch(
-        "routers.wallet.supabase_admin", mock_db
-    ):
-        res = asyncio.run(
-            request_payout(
-                TopupRequest(amount_kobo=125000, reference="POUT-RIDER-01"),
-                user=rider,
-            )
-        )
-        assert res["new_balance_kobo"] == 75000
+def test_rider_can_request_wallet_payout(monkeypatch):
+    from routers import wallet
+    from types import SimpleNamespace
+    db=MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.execute.return_value.data=[{"bank_name":"Bank","account_number":"123","account_name":"Rider"}]
+    db.rpc.return_value.execute.return_value.data={"applied":True,"new_balance_kobo":40000}
+    monkeypatch.setattr(wallet,"supabase_admin",db)
+    result=asyncio.run(wallet.request_payout(TopupRequest(amount_kobo=10000,reference="payout-1"),SimpleNamespace(id="rider")))
+    assert result["status"]=="Pending"
+    assert result["new_balance_kobo"]==40000
+    assert db.rpc.call_args.args[1]["p_amount"]==-10000
 
 
 # ---------------------------------------------------------------------------

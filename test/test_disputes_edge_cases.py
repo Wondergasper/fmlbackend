@@ -108,30 +108,22 @@ def test_edge_case_3_evidence_upload_swallowed_storage_exception():
 
 
 def test_edge_case_4_resolving_already_resolved_dispute_double_reconciliation():
-    """Verify resolving an already-resolved dispute is rejected to prevent double-reconciliation."""
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
-
-    already_resolved_dispute = {"id": "disp_resolved_999", "order_id": "ord_555", "status": "Resolved"}
-
-    with patch("routers.disputes.supabase") as mock_sp, patch("dependencies.supabase_admin") as mock_dep_sp:
-        def table_side_effect(table_name):
-            if table_name == "disputes":
-                return create_mock_db_chain(already_resolved_dispute)
-            return create_mock_db_chain([])
-
-        mock_sp.table.side_effect = table_side_effect
-        mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-
-        payload = {
-            "resolution_outcome": "Refund Buyer",
-            "resolution_notes": "Second resolution attempt"
-        }
-        response = client.patch("/disputes/disp_resolved_999/resolve", json=payload)
-
-        assert response.status_code == 400
-        assert "already resolved" in response.json()["detail"]
-
-    app.dependency_overrides.clear()
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi import HTTPException
+    from routers import disputes
+    import asyncio
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Refund Buyer"}
+    db.rpc.return_value.execute.side_effect=RuntimeError('Dispute already resolved')
+    with patch.object(disputes,"supabase_admin",db):
+        try:
+            asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Refund Buyer",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+            assert False, "Expected resolution failure"
+        except HTTPException as exc:
+            assert exc.status_code == 409
+    db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Refund Buyer","p_notes":"Reviewed"})
+    db.table.assert_not_called()
 
 
 if __name__ == "__main__":

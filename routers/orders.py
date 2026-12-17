@@ -12,7 +12,7 @@ Endpoints:
   GET   /orders/{order_id}/tracking    — Real-time tracking snapshot (all parties)
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from typing import Optional, List
 import logging
@@ -165,7 +165,8 @@ async def list_orders(user=Depends(get_current_user)):
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def place_order(
     payload: OrderCreate,
-    user=Depends(require_role(["customer"]))
+    user=Depends(require_role(["customer"])),
+    background_tasks: BackgroundTasks = None,
 ):
     """
     Place a new order. Deducts the total from the customer's wallet balance
@@ -282,114 +283,126 @@ async def place_order(
     except Exception as geo_exc:
         logger.warning(f"[orders] Geocoding failed for order {order_id}: {geo_exc}")
 
-    # ── Email notifications ────────────────────────────────────────────────
-    customer_profile_res = (
-        supabase.table("profiles")
-        .select("email, full_name")
-        .eq("id", user.id)
-        .execute()
-    )
-    customer_profile_data = customer_profile_res.data[0] if customer_profile_res.data else None
-    if customer_profile_data:
-        c_email = customer_profile_data.get("email", "")
-        c_name  = customer_profile_data.get("full_name", "Customer")
-        order_items_fmt = [
-            {
-                "name": db_products.get(item.product_id, {}).get("name", f"Product {item.product_id[:6]}"),
-                "quantity": item.quantity,
-                "unit_price_kobo": db_products[item.product_id]["price"],
-            }
-            for item in payload.items
-        ]
-        send_order_confirmation.delay(
-            c_email, c_name, order_id,
-            order_items_fmt,
-            grand_total_kobo,
-            payload.delivery_type,
-            payload.delivery_address,
-            new_balance,
+    async def notify_checkout():
+        # ── Email notifications ────────────────────────────────────────────────
+        customer_profile_res = (
+            supabase.table("profiles")
+            .select("email, full_name")
+            .eq("id", user.id)
+            .execute()
+        )
+        customer_profile_data = customer_profile_res.data[0] if customer_profile_res.data else None
+        if customer_profile_data:
+            c_email = customer_profile_data.get("email", "")
+            c_name  = customer_profile_data.get("full_name", "Customer")
+            order_items_fmt = [
+                {
+                    "name": db_products.get(item.product_id, {}).get("name", f"Product {item.product_id[:6]}"),
+                    "quantity": item.quantity,
+                    "unit_price_kobo": db_products[item.product_id]["price"],
+                }
+                for item in payload.items
+            ]
+            send_order_confirmation.delay(
+                c_email, c_name, order_id,
+                order_items_fmt,
+                grand_total_kobo,
+                payload.delivery_type,
+                payload.delivery_address,
+                new_balance,
+            )
+
+        # In-app persistent notification for customer
+        await create_notification(
+            user_id=user.id,
+            title="Order Placed",
+            message=f"Order #{order_id[:8]} placed successfully for ₦{grand_total_kobo / 100:,.2f}.",
+            type="order",
+            link=f"/dashboard/orders/{order_id}",
+            metadata={"order_id": order_id, "total_kobo": grand_total_kobo},
         )
 
-    # In-app persistent notification for customer
-    await create_notification(
-        user_id=user.id,
-        title="Order Placed",
-        message=f"Order #{order_id[:8]} placed successfully for ₦{grand_total_kobo / 100:,.2f}.",
-        type="order",
-        link=f"/dashboard/orders/{order_id}",
-        metadata={"order_id": order_id, "total_kobo": grand_total_kobo},
-    )
+        # Alert each unique vendor that has items in this order (batched, using cached db_products)
+        products_map = db_products
 
-    # Alert each unique vendor that has items in this order (batched, using cached db_products)
-    products_map = db_products
-
-    vendor_ids = set()
-    vendor_items_map = {}
-    for item in payload.items:
-        prod = products_map.get(item.product_id)
-        if not prod:
-            continue
-        vid = prod.get("vendor_id")
-        if not vid:
-            continue
-        vendor_ids.add(vid)
-        if vid not in vendor_items_map:
-            vendor_items_map[vid] = []
-        vendor_items_map[vid].append({
-            "name": prod.get("name", "Product"),
-            "quantity": item.quantity,
-            "unit_price_kobo": prod.get("price", 0),
-        })
-
-    if vendor_ids:
-        vendors_res = supabase.table("profiles").select("id, email, full_name").in_("id", list(vendor_ids)).execute()
-        vendor_profile_map = {v["id"]: v for v in (vendors_res.data or [])}
-
-        for vid in vendor_ids:
-            v_profile = vendor_profile_map.get(vid)
-            if not v_profile:
+        vendor_ids = set()
+        vendor_items_map = {}
+        for item in payload.items:
+            prod = products_map.get(item.product_id)
+            if not prod:
                 continue
-            v_email = v_profile.get("email", "")
-            v_name  = v_profile.get("full_name", "Vendor")
-            v_items = vendor_items_map.get(vid, [])
-            city = payload.delivery_address.split(",")[-1].strip()
-            send_new_sale_alert.delay(
-                v_email, v_name, order_id,
-                v_items,
-                payload.delivery_type,
-                city,
-            )
-            # In-app persistent notification for vendor
-            await create_notification(
-                user_id=vid,
-                title="New Order Received",
-                message=f"New order #{order_id[:8]} placed with {len(v_items)} item(s) from your store.",
-                type="order",
-                link="/dashboard/orders",
-                metadata={"order_id": order_id, "item_count": len(v_items)},
-            )
-            # Real-time WebSocket vendor alert broadcast
-            await connection_manager.broadcast_vendor_alert(
-                order_id=order_id,
-                vendor_id=vid,
-                message="New sale alert",
-                extra_data={"total_kobo": grand_total_kobo}
-            )
-
-        # Broadcast new delivery offer to online couriers via WebSocket
-        try:
-            await connection_manager.broadcast_new_delivery_offer({
-                "id": f"task-{order_id[:8]}",
-                "orderId": order_id,
-                "order_id": order_id,
-                "customerAddress": payload.delivery_address,
-                "deliveryType": normalized_delivery_type,
-                "itemsCount": len(payload.items),
-                "payoutKobo": 125000,
-                "status": "available",
+            vid = prod.get("vendor_id")
+            if not vid:
+                continue
+            vendor_ids.add(vid)
+            if vid not in vendor_items_map:
+                vendor_items_map[vid] = []
+            vendor_items_map[vid].append({
+                "name": prod.get("name", "Product"),
+                "quantity": item.quantity,
+                "unit_price_kobo": prod.get("price", 0),
             })
-        except Exception as ws_err:
-            logger.warning(f"[orders] Courier offer broadcast warning: {ws_err}")
+
+        if vendor_ids:
+            vendors_res = supabase.table("profiles").select("id, email, full_name").in_("id", list(vendor_ids)).execute()
+            vendor_profile_map = {v["id"]: v for v in (vendors_res.data or [])}
+
+            for vid in vendor_ids:
+                v_profile = vendor_profile_map.get(vid)
+                if not v_profile:
+                    continue
+                v_email = v_profile.get("email", "")
+                v_name  = v_profile.get("full_name", "Vendor")
+                v_items = vendor_items_map.get(vid, [])
+                city = payload.delivery_address.split(",")[-1].strip()
+                send_new_sale_alert.delay(
+                    v_email, v_name, order_id,
+                    v_items,
+                    payload.delivery_type,
+                    city,
+                )
+                # In-app persistent notification for vendor
+                await create_notification(
+                    user_id=vid,
+                    title="New Order Received",
+                    message=f"New order #{order_id[:8]} placed with {len(v_items)} item(s) from your store.",
+                    type="order",
+                    link="/dashboard/orders",
+                    metadata={"order_id": order_id, "item_count": len(v_items)},
+                )
+                # Real-time WebSocket vendor alert broadcast
+                await connection_manager.broadcast_vendor_alert(
+                    order_id=order_id,
+                    vendor_id=vid,
+                    message="New sale alert",
+                    extra_data={"total_kobo": grand_total_kobo}
+                )
+
+            # Broadcast new delivery offer to online couriers via WebSocket
+            try:
+                await connection_manager.broadcast_new_delivery_offer({
+                    "id": f"task-{order_id[:8]}",
+                    "orderId": order_id,
+                    "order_id": order_id,
+                    "customerAddress": payload.delivery_address,
+                    "deliveryType": normalized_delivery_type,
+                    "itemsCount": len(payload.items),
+                    "payoutKobo": 125000,
+                    "status": "available",
+                })
+            except Exception as ws_err:
+                logger.warning(f"[orders] Courier offer broadcast warning: {ws_err}")
+
+    async def safe_notify_checkout():
+        try:
+            await notify_checkout()
+        except Exception as exc:
+            logger.warning("Checkout notification failed: %s", type(exc).__name__)
+
+    if background_tasks is not None:
+        background_tasks.add_task(safe_notify_checkout)
+    else:
+        await safe_notify_checkout()
 
     return {
         "message": "Order placed successfully.",
@@ -477,6 +490,7 @@ async def get_order(order_id: str, user=Depends(get_current_user)):
 async def update_order_status(
     order_id: str,
     payload: OrderStatusUpdate,
+    background_tasks: BackgroundTasks,
     user=Depends(require_role(["customer", "vendor", "admin", "rider", "driver", "courier"]))
 ):
     """
@@ -493,220 +507,83 @@ async def update_order_status(
             detail=f"Invalid status. Must be one of: {allowed_statuses}"
         )
 
-    # Fetch caller role
-    profile_res = supabase.table("profiles").select("role").eq("id", user.id).execute()
-    profile_data = profile_res.data[0] if profile_res.data else None
-    role = (profile_data.get("role") if profile_data else getattr(user, "role", "customer")) or "customer"
+    # Authorization, transition validation and settlement share one transaction.
+    from starlette.concurrency import run_in_threadpool
+    try:
+        result = await run_in_threadpool(lambda: supabase_admin.rpc("marketplace_transition_order", {
+            "p_order_id": order_id, "p_actor_id": user.id,
+            "p_status": payload.status, "p_note": payload.note,
+        }).execute().data)
+    except Exception as exc:
+        message = str(exc)
+        if "Order not found" in message:
+            raise HTTPException(404, "Order not found.") from None
+        if "Access denied" in message:
+            raise HTTPException(403, "You cannot update this order.") from None
+        if "Invalid order transition" in message or "Order has an open dispute" in message:
+            raise HTTPException(409, "Order status changed or this transition is not allowed.") from None
+        logger.error("Order transition failed: %s", type(exc).__name__)
+        raise HTTPException(503, "Order status could not be updated.") from None
+    order_data = _enrich_order_row(result["order"])
+    if not result["changed"]:
+        return {"message": "Order status already applied.", "order": order_data, "data": order_data}
 
-    # Fetch order to verify ownership and current status
-    order_check = supabase_admin.table("orders").select("customer_id, status, driver_id, total_kobo").eq("id", order_id).execute()
-    if not order_check.data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-    db_order = order_check.data[0]
-    current_status = db_order.get("status")
-
-    # Prevent duplicate cancellation or cancelling a delivered order
-    if payload.status == "Cancelled" and current_status in ("Cancelled", "Delivered"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot cancel an order that is already {current_status}."
-        )
-
-    if role == "customer":
-        if db_order.get("customer_id") != user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only update your own orders."
-            )
-        if payload.status != "Cancelled":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Customers can only cancel orders."
-            )
-        if current_status not in ("Pending", "Processing"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Orders can only be cancelled while they are Pending or Processing."
-            )
-    elif role == "vendor":
-        vendor_check = (
-            supabase.table("order_items")
-            .select("id, products!inner(vendor_id)")
-            .eq("order_id", order_id)
-            .eq("products.vendor_id", user.id)
-            .limit(1)
-            .execute()
-        )
-        if not vendor_check.data:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only update orders containing your products."
-            )
-    elif role in ("rider", "driver", "courier"):
-        assigned_driver = db_order.get("driver_id")
-        if assigned_driver and assigned_driver != user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You are not the assigned courier for this order."
-            )
-        if payload.status not in ("Processing", "In Transit", "Delivered"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Couriers can only update status to Processing, In Transit, or Delivered."
-            )
-
-    update_data = {"status": payload.status}
-    if payload.note:
-        update_data["status_note"] = payload.note
-
-    res = supabase_admin.table("orders").update(update_data).eq("id", order_id).execute()
-
-    if not res.data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
-    # ── On first transition to Delivered: credit vendor earnings (95% net) ──
-    if payload.status == "Delivered" and current_status != "Delivered":
-        try:
-            v_items_res = (
-                supabase_admin.table("order_items")
-                .select("quantity, unit_price_kobo, products(vendor_id)")
-                .eq("order_id", order_id)
+    async def notify_status():
+        # ── Email notifications ────────────────────────────────────────────────
+        customer_id = order_data.get("customer_id")
+        if customer_id:
+            cust_res = (
+                supabase.table("profiles")
+                .select("email, full_name")
+                .eq("id", customer_id)
                 .execute()
             )
-            vendor_payouts = {}
-            for oi in (v_items_res.data or []):
-                if not isinstance(oi, dict):
-                    continue
-                prod_info = oi.get("products") or {}
-                vid = prod_info.get("vendor_id") if isinstance(prod_info, dict) else None
-                qty = oi.get("quantity") or 0
-                u_price = oi.get("unit_price_kobo") or 0
-                if vid and qty > 0 and u_price > 0:
-                    vendor_payouts[vid] = vendor_payouts.get(vid, 0) + int(qty * u_price * 0.95)
+            cust_data = cust_res.data[0] if cust_res.data else None
+            if cust_data:
+                c_email   = cust_data.get("email", "")
+                c_name    = cust_data.get("full_name", "Customer")
+                c_address = order_data.get("delivery_address", "")
+                c_total   = order_data.get("total_kobo", 0)
 
-            for vid, earn_kobo in vendor_payouts.items():
-                v_prof = supabase_admin.table("profiles").select("wallet_balance").eq("id", vid).execute()
-                if v_prof.data and isinstance(v_prof.data[0], dict):
-                    v_bal = v_prof.data[0].get("wallet_balance") or 0
-                    supabase_admin.table("profiles").update(
-                        {"wallet_balance": v_bal + earn_kobo}
-                    ).eq("id", vid).execute()
-                    supabase_admin.table("wallet_transactions").insert({
-                        "user_id": vid,
-                        "type": "Credit",
-                        "amount_kobo": earn_kobo,
-                        "reference": f"earning_order_{order_id}_{vid[:6]}",
-                        "status": "Success",
-                        "description": f"95% net harvest earnings for delivered order #{order_id[:8]}",
-                    }).execute()
-        except Exception as exc:
-            logger.warning(f"[orders] Vendor earnings credit on delivery skipped for {order_id}: {exc}")
+                if payload.status == "In Transit":
+                    send_order_in_transit.delay(
+                        c_email, c_name, order_id, c_address,
+                    )
+                elif payload.status == "Delivered":
+                    send_order_delivered.delay(
+                        c_email, c_name, order_id,
+                    )
+                elif payload.status == "Cancelled":
+                    send_order_cancelled.delay(
+                        c_email, c_name, order_id, c_total, payload.note,
+                    )
 
-    # ── On cancellation: restore product stock + refund customer wallet ───────
-    if payload.status == "Cancelled":
-        try:
-            items_res = (
-                supabase_admin.table("order_items")
-                .select("product_id, quantity")
-                .eq("order_id", order_id)
-                .execute()
+            # In-app persistent notification for customer
+            note_suffix = f" - Note: {payload.note}" if payload.note else ""
+            await create_notification(
+                user_id=customer_id,
+                title=f"Order {payload.status}",
+                message=f"Your order #{order_id[:8]} status is now {payload.status.lower()}{note_suffix}.",
+                type="order",
+                link=f"/dashboard/orders/{order_id}",
+                metadata={"order_id": order_id, "status": payload.status, "note": payload.note},
             )
-            for oi in (items_res.data or []):
-                product_id = oi.get("product_id")
-                quantity = oi.get("quantity")
-                if not product_id or quantity is None:
-                    continue
-                prod_res = (
-                    supabase_admin.table("products")
-                    .select("stock")
-                    .eq("id", product_id)
-                    .execute()
-                )
-                if prod_res.data:
-                    restored = prod_res.data[0]["stock"] + quantity
-                    supabase_admin.table("products").update(
-                        {"stock": restored}
-                    ).eq("id", product_id).execute()
-        except Exception as exc:
-            logger.warning(f"[orders] Stock restore on cancellation failed for {order_id}: {exc}")
 
+        # Trigger real-time WebSocket order status update broadcast
+        await connection_manager.broadcast_order_status(
+            order_id=order_id,
+            status=payload.status,
+            note=payload.note
+        )
+
+
+    async def safe_notify_status():
         try:
-            order_data_inner = res.data[0]
-            cust_id = order_data_inner.get("customer_id")
-            total = order_data_inner.get("total_kobo", 0)
-            if cust_id and total:
-                bal_res = (
-                    supabase_admin.table("profiles")
-                    .select("wallet_balance")
-                    .eq("id", cust_id)
-                    .execute()
-                )
-                if bal_res.data:
-                    cur_bal = bal_res.data[0].get("wallet_balance", 0)
-                    supabase_admin.table("profiles").update(
-                        {"wallet_balance": cur_bal + total}
-                    ).eq("id", cust_id).execute()
-
-                    # Log refund transaction for audit trail
-                    supabase_admin.table("wallet_transactions").insert({
-                        "user_id": cust_id,
-                        "type": "Refund",
-                        "amount_kobo": total,
-                        "reference": f"refund_order_{order_id}",
-                        "status": "Success",
-                        "description": f"Refund for cancelled order {order_id}",
-                    }).execute()
+            await notify_status()
         except Exception as exc:
-            logger.warning(f"[orders] Wallet refund on cancellation failed for {order_id}: {exc}")
+            logger.warning("Order notification failed: %s", type(exc).__name__)
 
-
-    # ── Email notifications ────────────────────────────────────────────────
-    order_data = _enrich_order_row(res.data[0])
-    customer_id = order_data.get("customer_id")
-    if customer_id:
-        cust_res = (
-            supabase.table("profiles")
-            .select("email, full_name")
-            .eq("id", customer_id)
-            .execute()
-        )
-        cust_data = cust_res.data[0] if cust_res.data else None
-        if cust_data:
-            c_email   = cust_data.get("email", "")
-            c_name    = cust_data.get("full_name", "Customer")
-            c_address = order_data.get("delivery_address", "")
-            c_total   = order_data.get("total_kobo", 0)
-
-            if payload.status == "In Transit":
-                send_order_in_transit.delay(
-                    c_email, c_name, order_id, c_address,
-                )
-            elif payload.status == "Delivered":
-                send_order_delivered.delay(
-                    c_email, c_name, order_id,
-                )
-            elif payload.status == "Cancelled":
-                send_order_cancelled.delay(
-                    c_email, c_name, order_id, c_total, payload.note,
-                )
-
-        # In-app persistent notification for customer
-        note_suffix = f" - Note: {payload.note}" if payload.note else ""
-        await create_notification(
-            user_id=customer_id,
-            title=f"Order {payload.status}",
-            message=f"Your order #{order_id[:8]} status is now {payload.status.lower()}{note_suffix}.",
-            type="order",
-            link=f"/dashboard/orders/{order_id}",
-            metadata={"order_id": order_id, "status": payload.status, "note": payload.note},
-        )
-
-    # Trigger real-time WebSocket order status update broadcast
-    await connection_manager.broadcast_order_status(
-        order_id=order_id,
-        status=payload.status,
-        note=payload.note
-    )
+    background_tasks.add_task(safe_notify_status)
 
     return {"message": f"Order status updated to '{payload.status}'.", "order": order_data, "data": order_data}
 

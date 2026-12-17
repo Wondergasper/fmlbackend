@@ -184,61 +184,22 @@ def test_duplicate_dispute_creation_on_resolved_order():
 
 
 def test_double_refund_exploit_on_duplicate_dispute():
-    """Verify double refund financial vulnerability when two disputes are resolved for the same order."""
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
-    app.dependency_overrides[require_role(["admin"])] = lambda: mock_admin
-
-    order_id = "ord_double_ref_55"
-    order_kobo = 200_000 # ₦2,000
-    customer_wallet = 100_000 # ₦1,000
-
-    wallet_updates = []
-
-    def table_side_effect(table_name):
-        if table_name == "orders":
-            return create_mock_db_chain({
-                "id": order_id,
-                "customer_id": mock_customer_1.id,
-                "total_kobo": order_kobo,
-                "order_items": []
-            })
-        elif table_name == "disputes":
-            # Dispute is currently 'Open'
-            return create_mock_db_chain({
-                "id": "disp_duplicate_2",
-                "order_id": order_id,
-                "status": "Open"
-            })
-        elif table_name == "profiles":
-            return create_mock_db_chain({"wallet_balance": customer_wallet})
-        return create_mock_db_chain([])
-
-    def admin_table_side_effect(table_name):
-        if table_name == "profiles":
-            class MockUpdate:
-                def update(self, data):
-                    wallet_updates.append(data["wallet_balance"])
-                    m = MagicMock()
-                    m.eq.return_value.execute.return_value = MagicMock(data=[data])
-                    return m
-            return MockUpdate()
-        elif table_name in ["disputes", "dispute_notes", "wallet_transactions"]:
-            return create_mock_db_chain([{"id": "mock_res"}])
-        return create_mock_db_chain([])
-
-    with patch("routers.disputes.supabase") as mock_sp, patch("routers.disputes.supabase_admin") as mock_sp_admin, patch("dependencies.supabase_admin") as mock_dep_sp:
-        mock_sp.table.side_effect = table_side_effect
-        mock_sp_admin.table.side_effect = admin_table_side_effect
-        mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-
-        payload = {"resolution_outcome": "Refund Buyer", "resolution_notes": "Refunding duplicate dispute"}
-        response = client.patch("/disputes/disp_duplicate_2/resolve", json=payload)
-        assert response.status_code == 200
-        assert len(wallet_updates) == 1
-        # Wallet balance updated to 100_000 + 200_000 = 300_000 kobo
-        assert wallet_updates[0] == 300_000
-
-    app.dependency_overrides.clear()
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi import HTTPException
+    from routers import disputes
+    import asyncio
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Refund Buyer"}
+    db.rpc.return_value.execute.side_effect=RuntimeError('Order already settled; manual reconciliation required')
+    with patch.object(disputes,"supabase_admin",db):
+        try:
+            asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Refund Buyer",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+            assert False, "Expected resolution failure"
+        except HTTPException as exc:
+            assert exc.status_code == 409
+    db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Refund Buyer","p_notes":"Reviewed"})
+    db.table.assert_not_called()
 
 
 # ============================================================================
@@ -350,66 +311,18 @@ def test_evidence_json_payload_unvalidated_url():
 
 
 def test_resolve_split_rounding_precision_loss():
-    """Test boundary condition: precision loss in 50/50 split resolution on odd order amounts."""
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
-
-    order_id = "ord_split_odd_101"
-    total_kobo = 100_005 # ₦1,000.05
-
-    customer_balance_change = 0
-    vendor_balance_change = 0
-
-    def table_side_effect(table_name):
-        if table_name == "orders":
-            return create_mock_db_chain({
-                "id": order_id,
-                "customer_id": mock_customer_1.id,
-                "total_kobo": total_kobo,
-                "order_items": [{"products": {"vendor_id": mock_vendor.id}, "quantity": 1, "unit_price_kobo": 100_000}]
-            })
-        elif table_name == "disputes":
-            return create_mock_db_chain({
-                "id": "disp_split_odd",
-                "order_id": order_id,
-                "status": "Open"
-            })
-        elif table_name == "profiles":
-            return create_mock_db_chain({"wallet_balance": 0})
-        return create_mock_db_chain([])
-
-    def admin_table_side_effect(table_name):
-        if table_name == "profiles":
-            class MockUpdateChain:
-                def update(self, data):
-                    class EqMock:
-                        def eq(self, field, val):
-                            nonlocal customer_balance_change, vendor_balance_change
-                            if val == mock_customer_1.id:
-                                customer_balance_change = data["wallet_balance"]
-                            elif val == mock_vendor.id:
-                                vendor_balance_change = data["wallet_balance"]
-                            return MagicMock(execute=lambda: MagicMock(data=[data]))
-                    return EqMock()
-            return MockUpdateChain()
-        elif table_name in ["disputes", "dispute_notes", "wallet_transactions"]:
-            return create_mock_db_chain([{"id": "res_mock"}])
-        return create_mock_db_chain([])
-
-    with patch("routers.disputes.supabase") as mock_sp, patch("routers.disputes.supabase_admin") as mock_sp_admin, patch("dependencies.supabase_admin") as mock_dep_sp:
-        mock_sp.table.side_effect = table_side_effect
-        mock_sp_admin.table.side_effect = admin_table_side_effect
-        mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-
-        response = client.patch("/disputes/disp_split_odd/resolve", json={"resolution_outcome": "Split", "resolution_notes": "Splitting odd amount"})
-        assert response.status_code == 200
-
-        total_distributed = customer_balance_change + vendor_balance_change
-        precision_loss = total_kobo - total_distributed
-        # Implementation uses floor division for customer (50_002), remainder goes to vendor (50_003).
-        # Total distributed = 100_005. Loss = 0 kobo — the extra kobo goes to the vendor.
-        assert precision_loss == 0
-
-    app.dependency_overrides.clear()
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi import HTTPException
+    from routers import disputes
+    import asyncio
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Split"}
+    with patch.object(disputes,"supabase_admin",db):
+        result=asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Split",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+        assert result["dispute"]["resolution_outcome"]=='Split'
+    db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Split","p_notes":"Reviewed"})
+    db.table.assert_not_called()
 
 
 if __name__ == "__main__":

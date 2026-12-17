@@ -433,48 +433,24 @@ async def submit_proof_of_delivery(
     if not payload.recipient_name.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Recipient signature name is required.")
 
-    order_check = supabase_admin.table("orders").select("id, status, driver_id").eq("id", order_id).execute()
-    if not order_check.data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
-    order_row = order_check.data[0]
-    if order_row.get("status") == "Delivered":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Proof of delivery already submitted for this order.")
-
-    caller_role = getattr(user, "role", "rider")
-    assigned_driver = order_row.get("driver_id")
-    if assigned_driver and assigned_driver != user.id and caller_role not in ("admin", "logist"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not the assigned courier for this order.")
-
+    from starlette.concurrency import run_in_threadpool
+    try:
+        await run_in_threadpool(lambda: supabase_admin.rpc("marketplace_delivery_proof", {
+            "p_order_id": order_id, "p_actor_id": user.id, "p_image_url": payload.image_url,
+            "p_recipient_name": payload.recipient_name, "p_notes": payload.notes,
+        }).execute())
+    except Exception as exc:
+        message = str(exc)
+        if "Access denied" in message:
+            raise HTTPException(403, "You are not the assigned courier for this order.") from None
+        if "Order not found" in message:
+            raise HTTPException(404, "Order not found.") from None
+        if "transition" in message or "open dispute" in message:
+            raise HTTPException(409, "This order cannot be completed.") from None
+        raise HTTPException(503, "Delivery could not be completed; no changes were committed.") from None
     now_iso = datetime.now(timezone.utc).isoformat()
     receipt_id = f"POD-REC-{order_id[:6].upper()}"
     payout_kobo = 125000
-
-    update_fields = {
-        "status": "Delivered",
-        "proof_of_delivery_url": payload.image_url,
-        "pod_recipient_name": payload.recipient_name,
-        "pod_notes": payload.notes or ""
-    }
-
-    supabase_admin.table("orders").update(update_fields).eq("id", order_id).execute()
-
-    # Credit courier wallet balance and record ledger transaction (best-effort)
-    try:
-        prof_res = supabase_admin.table("profiles").select("wallet_balance").eq("id", user.id).execute()
-        if prof_res.data and isinstance(prof_res.data[0], dict):
-            cur_bal = prof_res.data[0].get("wallet_balance") or 0
-            supabase_admin.table("profiles").update({"wallet_balance": cur_bal + payout_kobo}).eq("id", user.id).execute()
-            supabase_admin.table("wallet_transactions").insert({
-                "user_id": user.id,
-                "type": "Credit",
-                "amount_kobo": payout_kobo,
-                "reference": f"pod_earning_{order_id}",
-                "status": "Success",
-                "description": f"Courier delivery payout for order #{order_id[:8]}",
-            }).execute()
-    except Exception:
-        pass
 
     await connection_manager.broadcast_order_updated(order_id, "Delivered", {
         "proofOfDeliveryUrl": payload.image_url,

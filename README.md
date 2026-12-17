@@ -199,3 +199,7 @@ RUN_INTEGRATION=1 python -m pytest
 - Path-traversal protection on file operations
 - Rate limiting on all endpoints (Redis-backed)
 - OTP codes with 10-minute expiry
+
+## Financial integrity deployment
+
+Apply the financial migration before deploying this API. See [deployment instructions](docs/FINANCIAL_INTEGRITY.md) for migration order, Celery setup, and staging validation.

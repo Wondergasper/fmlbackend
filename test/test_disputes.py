@@ -369,107 +369,33 @@ def test_vendor_dispute_visibility():
 
 
 def test_admin_resolve_dispute_refund_buyer():
-    """Verify admin resolution with outcome 'Refund Buyer' updates status and triggers wallet refund."""
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
-
-    existing_dispute = {"id": "disp_001", "order_id": "ord_100", "status": "Open"}
-    updated_dispute = [{
-        "id": "disp_001",
-        "order_id": "ord_100",
-        "status": "Resolved",
-        "resolution_outcome": "Refund Buyer",
-        "resolution_notes": "Refund approved due to damaged delivery"
-    }]
-    order_mock = {
-        "id": "ord_100",
-        "customer_id": mock_customer.id,
-        "total_kobo": 500000,
-        "order_items": [{"products": {"vendor_id": mock_vendor.id}}]
-    }
-    profile_mock = {"wallet_balance": 100000}
-
-    with patch("routers.disputes.supabase") as mock_sp, patch("routers.disputes.supabase_admin") as mock_sp_admin, patch("dependencies.supabase_admin") as mock_dep_sp:
-        def table_side_effect(table_name):
-            if table_name == "disputes":
-                return create_mock_db_chain(existing_dispute)
-            elif table_name == "orders":
-                return create_mock_db_chain(order_mock)
-            elif table_name == "profiles":
-                return create_mock_db_chain(profile_mock)
-            return create_mock_db_chain([])
-        mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-
-        def admin_table_side_effect(table_name):
-            if table_name == "disputes":
-                return create_mock_db_chain(updated_dispute)
-            elif table_name in ["dispute_notes", "profiles", "wallet_transactions"]:
-                return create_mock_db_chain([{"id": "tx_001"}])
-            return create_mock_db_chain([])
-
-        mock_sp.table.side_effect = table_side_effect
-        mock_sp_admin.table.side_effect = admin_table_side_effect
-
-        payload = {
-            "resolution_outcome": "Refund Buyer",
-            "resolution_notes": "Refund approved due to damaged delivery"
-        }
-        response = client.patch("/disputes/disp_001/resolve", json=payload)
-        assert response.status_code == 200
-        res_json = response.json()
-        assert "Refund Buyer" in res_json["message"]
-        assert res_json["dispute"]["resolution_outcome"] == "Refund Buyer"
-
-    app.dependency_overrides.clear()
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi import HTTPException
+    from routers import disputes
+    import asyncio
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Refund Buyer"}
+    with patch.object(disputes,"supabase_admin",db):
+        result=asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Refund Buyer",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+        assert result["dispute"]["resolution_outcome"]=='Refund Buyer'
+    db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Refund Buyer","p_notes":"Reviewed"})
+    db.table.assert_not_called()
 
 
 def test_admin_resolve_dispute_multi_vendor_release():
-    """Verify Release to Vendor accurately calculates and credits multiple vendors."""
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
-
-    existing_dispute = {"id": "disp_multi", "order_id": "ord_multi", "status": "Open"}
-    updated_dispute = [{
-        "id": "disp_multi",
-        "status": "Resolved",
-        "resolution_outcome": "Release to Vendor",
-        "resolution_notes": "Order delivered verified"
-    }]
-    order_mock = {
-        "id": "ord_multi",
-        "customer_id": mock_customer.id,
-        "total_kobo": 3000,
-        "order_items": [
-            {"vendor_id": "v1", "quantity": 2, "unit_price_kobo": 1000},
-            {"vendor_id": "v2", "quantity": 1, "unit_price_kobo": 1000}
-        ]
-    }
-
-    with patch("routers.disputes.supabase") as mock_sp, patch("routers.disputes.supabase_admin") as mock_sp_admin, patch("dependencies.supabase_admin") as mock_dep_sp:
-        def table_side_effect(table_name):
-            if table_name == "disputes":
-                return create_mock_db_chain(existing_dispute)
-            elif table_name == "orders":
-                return create_mock_db_chain(order_mock)
-            elif table_name == "profiles":
-                return create_mock_db_chain({"wallet_balance": 500})
-            return create_mock_db_chain([])
-        mock_dep_sp.table.return_value = create_mock_db_chain({"role": "admin"})
-
-        def admin_table_side_effect(table_name):
-            if table_name == "disputes":
-                return create_mock_db_chain(updated_dispute)
-            return create_mock_db_chain([{"id": "ok"}])
-
-        mock_sp.table.side_effect = table_side_effect
-        mock_sp_admin.table.side_effect = admin_table_side_effect
-
-        response = client.patch("/disputes/disp_multi/resolve", json={
-            "resolution_outcome": "Release to Vendor",
-            "resolution_notes": "Order delivered verified"
-        })
-        assert response.status_code == 200
-        assert response.json()["dispute"]["status"] == "Resolved"
-
-    app.dependency_overrides.clear()
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi import HTTPException
+    from routers import disputes
+    import asyncio
+    db=MagicMock()
+    db.rpc.return_value.execute.return_value.data={"id":"dispute","status":"Resolved","resolution_outcome":"Release to Vendor"}
+    with patch.object(disputes,"supabase_admin",db):
+        result=asyncio.run(disputes.resolve_dispute("dispute",disputes.DisputeResolve(resolution_outcome="Release to Vendor",resolution_notes="Reviewed"),SimpleNamespace(id="admin")))
+        assert result["dispute"]["resolution_outcome"]=='Release to Vendor'
+    db.rpc.assert_called_once_with("marketplace_resolve_dispute",{"p_dispute_id":"dispute","p_actor_id":"admin","p_outcome":"Release to Vendor","p_notes":"Reviewed"})
+    db.table.assert_not_called()
 
 
 def test_resolve_dispute_missing_notes_or_outcome():
