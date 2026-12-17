@@ -50,6 +50,7 @@ def test_verified_credit_uses_one_rpc_and_replay_has_no_notification(monkeypatch
     monkeypatch.setattr(wallet, "verify_paystack_transaction", lambda _: txn())
     tasks = BackgroundTasks()
     result = asyncio.run(wallet.process_payment("pay-1", "buyer", 10000, tasks))
+    assert result["status"] == "success"
     assert result["applied"] == applied
     assert result["amount_added_kobo"] == (10000 if applied else 0)
     assert len(tasks.tasks) == int(applied)

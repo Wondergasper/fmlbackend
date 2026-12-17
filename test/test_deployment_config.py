@@ -14,7 +14,7 @@ def test_storefront_origins_survive_legacy_environment_configuration():
     from config import Settings
     settings = Settings(_env_file=None, cors_origins=' https://legacy.example/ , ,http://localhost:5173 ')
     assert settings.allowed_cors_origins == [
-        'https://farmersmarketltd.com', 'https://www.farmersmarketltd.com',
+        'https://farmersmarketltd.com', 'https://www.farmersmarketltd.com', 'https://farmermarket-navy.vercel.app',
         'https://legacy.example', 'http://localhost:5173',
     ]
 
@@ -25,12 +25,12 @@ def test_storefront_login_preflight_and_untrusted_origins():
     client = TestClient(app)
     headers = {'Access-Control-Request-Method':'POST',
                'Access-Control-Request-Headers':'content-type,authorization,idempotency-key'}
-    for origin in ('https://farmersmarketltd.com', 'https://www.farmersmarketltd.com'):
+    for origin in ('https://farmersmarketltd.com', 'https://www.farmersmarketltd.com', 'https://farmermarket-navy.vercel.app'):
         response = client.options('/auth/login', headers={**headers,'Origin':origin})
         assert response.status_code == 200
         assert response.headers['access-control-allow-origin'] == origin
         assert response.headers['access-control-allow-credentials'] == 'true'
-    for origin in ('https://farmersmarketltd.com.attacker.example', 'https://attacker.example'):
+    for origin in ('https://farmersmarketltd.com.attacker.example', 'https://attacker.example', 'https://farmermarket-navy.vercel.app.attacker.example'):
         assert client.options('/auth/login', headers={**headers,'Origin':origin}).status_code == 400
 
 

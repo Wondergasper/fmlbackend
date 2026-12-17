@@ -73,7 +73,7 @@ async def process_payment(reference, user_id, expected_amount, background_tasks)
     balance = result["new_balance_kobo"]
     if result["applied"]:
         background_tasks.add_task(notify_topup, user_id, amount, reference, balance)
-    return {"message": "Payment verified and wallet updated.", "amount_added_kobo": amount if result["applied"] else 0,
+    return {"status": "success", "message": "Payment verified and wallet updated.", "amount_added_kobo": amount if result["applied"] else 0,
             "new_balance_kobo": balance, "new_balance_naira": balance / 100, "formatted": f"NGN {balance / 100:,.2f}", "applied": result["applied"]}
 
 @router.post("/topup")

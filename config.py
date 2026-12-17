@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     def allowed_cors_origins(self) -> list[str]:
         # The production storefront remains allowed when a deployment still has
         # an older CORS_ORIGINS value. Environment entries add other clients.
-        storefront = ("https://farmersmarketltd.com", "https://www.farmersmarketltd.com")
+        storefront = ("https://farmersmarketltd.com", "https://www.farmersmarketltd.com", "https://farmermarket-navy.vercel.app")
         configured = (origin.strip().rstrip("/") for origin in self.cors_origins.split(","))
         return list(dict.fromkeys([*storefront, *(origin for origin in configured if origin)]))
 
